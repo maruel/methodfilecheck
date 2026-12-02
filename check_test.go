@@ -374,7 +374,6 @@ func (f *Foo) B() {}
 // runCheck writes files to a temporary package, changes into it so reports use
 // relative paths, and returns the report lines.
 func runCheck(t *testing.T, files map[string]string) []string {
-	t.Helper()
 	vs, err := Check(pkgFromFiles(t, files))
 	if err != nil {
 		t.Fatal(err)
@@ -389,7 +388,6 @@ func runCheck(t *testing.T, files map[string]string) []string {
 // pkgFromFiles builds a Package description from in-memory sources and
 // changes into its directory so reports use relative paths.
 func pkgFromFiles(t *testing.T, files map[string]string) Package {
-	t.Helper()
 	dir := t.TempDir()
 	t.Chdir(dir)
 	pkg := Package{ImportPath: "p", Dir: dir}
@@ -419,18 +417,20 @@ func TestCheckMissingFile(t *testing.T) {
 	}
 }
 
-func TestViolationString(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-	v := Violation{File: filepath.Join(dir, "a.go"), Line: 3, Message: "boom"}
-	if got, want := v.String(), "a.go:3: boom"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	// Outside the working directory, the path stays absolute.
-	v.File = filepath.Join(dir, "sub", "..", "..", "elsewhere.go")
-	if got := v.String(); !strings.HasPrefix(got, string(filepath.Separator)) {
-		t.Fatalf("got %q, want an absolute path", got)
-	}
+func TestViolation(t *testing.T) {
+	t.Run("String", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		v := Violation{File: filepath.Join(dir, "a.go"), Line: 3, Message: "boom"}
+		if got, want := v.String(), "a.go:3: boom"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		// Outside the working directory, the path stays absolute.
+		v.File = filepath.Join(dir, "sub", "..", "..", "elsewhere.go")
+		if got := v.String(); !strings.HasPrefix(got, string(filepath.Separator)) {
+			t.Fatalf("got %q, want an absolute path", got)
+		}
+	})
 }
 
 func TestReceiverTypeName(t *testing.T) {

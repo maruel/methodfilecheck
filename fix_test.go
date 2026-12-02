@@ -25,11 +25,11 @@ type Foo struct{}
 
 func (f *Foo) A() {}
 `}
-		pkg := writeFiles(t, files)
+		pkg := pkgFromFiles(t, files)
 		if _, err := FixPackage(pkg); err != nil {
 			t.Fatal(err)
 		}
-		wantFiles(t, dirOf(t, pkg), files)
+		wantFiles(t, pkg.Dir, files)
 	})
 	t.Run("error", func(t *testing.T) {
 		cases := []struct {
@@ -275,74 +275,81 @@ func NewBar() *Bar { return nil }
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
-				pkg := writeFiles(t, c.files)
+				pkg := pkgFromFiles(t, c.files)
 				vs, err := FixPackage(pkg)
 				if err != nil {
 					t.Fatalf("violations remaining:\n%s\nerr: %v", joinViolations(vs), err)
 				}
-				dir := dirOf(t, pkg)
-				wantFiles(t, dir, c.want)
+				wantFiles(t, pkg.Dir, c.want)
 				// Fixing again changes nothing.
 				vs, err = FixPackage(pkg)
 				if err != nil || len(vs) != 0 {
 					t.Fatalf("not idempotent: %v, %v", vs, err)
 				}
-				wantFiles(t, dir, c.want)
+				wantFiles(t, pkg.Dir, c.want)
 			})
 		}
 	})
 }
 
-func TestLineEditMatchesContents(t *testing.T) {
-	// For every same-file fix, splicing the LineEdit ranges into the file must
-	// produce the same result as Contents.
-	cases := []struct {
-		name  string
-		files map[string]string
-	}{
-		{"free function between type and methods", map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc helper() {}\n\nfunc (f *Foo) A() {}\n"}},
-		{"method before type", map[string]string{"a.go": "package p\n\nfunc (f *Foo) A() {}\n\ntype Foo struct{}\n"}},
-		{"constructor after methods", map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc (f *Foo) A() {}\n\nfunc NewFoo() *Foo { return nil }\n"}},
-		{"interleaved receivers", map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc (f *Foo) A() {}\n\ntype Bar struct{}\n\nfunc (b *Bar) A() {}\n\nfunc (f *Foo) B() {}\n"}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			pkg := writeFiles(t, c.files)
-			vs, err := Check(pkg)
-			if err != nil || len(vs) == 0 {
-				t.Fatalf("expected violations, got %v, %v", vs, err)
-			}
-			for _, v := range vs {
-				if v.Fix == nil || v.Fix.SrcFile != v.Fix.DstFile {
-					continue
+func TestFix(t *testing.T) {
+	t.Run("Contents", func(t *testing.T) {
+		f := &Fix{SrcFile: filepath.Join(t.TempDir(), "a.go"), SrcStart: 1, SrcEnd: 2, DstFile: "a.go", DstLine: 1}
+		if _, err := f.Contents(); err == nil {
+			t.Error("expected a format error")
+		}
+	})
+	t.Run("LineEdit", func(t *testing.T) {
+		// For every same-file fix, splicing the LineEdit ranges into the file must
+		// produce the same result as Contents.
+		cases := []struct {
+			name  string
+			files map[string]string
+		}{
+			{"free function between type and methods", map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc helper() {}\n\nfunc (f *Foo) A() {}\n"}},
+			{"method before type", map[string]string{"a.go": "package p\n\nfunc (f *Foo) A() {}\n\ntype Foo struct{}\n"}},
+			{"constructor after methods", map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc (f *Foo) A() {}\n\nfunc NewFoo() *Foo { return nil }\n"}},
+			{"interleaved receivers", map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc (f *Foo) A() {}\n\ntype Bar struct{}\n\nfunc (b *Bar) A() {}\n\nfunc (f *Foo) B() {}\n"}},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				pkg := pkgFromFiles(t, c.files)
+				vs, err := Check(pkg)
+				if err != nil || len(vs) == 0 {
+					t.Fatalf("expected violations, got %v, %v", vs, err)
 				}
-				start, end, replacement, ok := v.Fix.LineEdit()
-				if !ok {
-					t.Fatal("LineEdit returned false for a same-file fix")
+				for _, v := range vs {
+					if v.Fix == nil || v.Fix.SrcFile != v.Fix.DstFile {
+						continue
+					}
+					start, end, replacement, ok := v.Fix.LineEdit()
+					if !ok {
+						t.Fatal("LineEdit returned false for a same-file fix")
+					}
+					lines := strings.Split(strings.TrimSuffix(read(t, v.Fix.SrcFile), "\n"), "\n")
+					var out []string
+					out = append(out, lines[:start-1]...)
+					out = append(out, replacement...)
+					out = append(out, lines[end:]...)
+					want, err := v.Fix.Contents()
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := format.Source([]byte(strings.Join(out, "\n") + "\n"))
+					if err != nil {
+						t.Fatalf("spliced file does not parse: %v\n%s", err, strings.Join(out, "\n"))
+					}
+					if !bytes.Equal(got, want[v.Fix.SrcFile]) {
+						t.Fatalf("LineEdit splice disagrees with Contents:\n%s\nwant:\n%s", got, want[v.Fix.SrcFile])
+					}
 				}
-				lines := strings.Split(strings.TrimSuffix(read(t, v.Fix.SrcFile), "\n"), "\n")
-				var out []string
-				out = append(out, lines[:start-1]...)
-				out = append(out, replacement...)
-				out = append(out, lines[end:]...)
-				want, err := v.Fix.Contents()
-				if err != nil {
-					t.Fatal(err)
-				}
-				got, err := format.Source([]byte(strings.Join(out, "\n") + "\n"))
-				if err != nil {
-					t.Fatalf("spliced file does not parse: %v\n%s", err, strings.Join(out, "\n"))
-				}
-				if !bytes.Equal(got, want[v.Fix.SrcFile]) {
-					t.Fatalf("LineEdit splice disagrees with Contents:\n%s\nwant:\n%s", got, want[v.Fix.SrcFile])
-				}
-			}
-		})
-	}
+			})
+		}
+	})
 }
 
 func TestFixPackagePreservesFileMode(t *testing.T) {
-	pkg := writeFiles(t, map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc helper() {}\n\nfunc (f *Foo) A() {}\n"})
+	pkg := pkgFromFiles(t, map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc helper() {}\n\nfunc (f *Foo) A() {}\n"})
 	path := filepath.Join(pkg.Dir, "a.go")
 	if err := os.Chmod(path, 0o644); err != nil { //nolint:gosec // testing that modes are preserved.
 		t.Fatal(err)
@@ -360,7 +367,7 @@ func TestFixPackagePreservesFileMode(t *testing.T) {
 }
 
 func TestFixPackageBatchesAcrossFiles(t *testing.T) {
-	pkg := writeFiles(t, map[string]string{
+	pkg := pkgFromFiles(t, map[string]string{
 		"a.go": "package p\n\ntype Foo struct{}\n\nfunc helper() {}\n\nfunc (f *Foo) A() {}\n",
 		"b.go": "package p\n\ntype Bar struct{}\n\nfunc helper2() {}\n\nfunc (b *Bar) B() {}\n",
 	})
@@ -379,7 +386,7 @@ func TestFixPackageBatchesAcrossFiles(t *testing.T) {
 func TestFixPackageCycles(t *testing.T) {
 	// Two types in one grouped decl each with methods cannot both be adjacent
 	// to their type; the fixer must stop instead of looping forever.
-	pkg := writeFiles(t, map[string]string{"a.go": `package p
+	pkg := pkgFromFiles(t, map[string]string{"a.go": `package p
 
 type (
 	Foo struct{}
@@ -403,7 +410,7 @@ func TestFixPackageImports(t *testing.T) {
 	if _, err := exec.LookPath("goimports"); err != nil {
 		t.Skip("goimports is not installed")
 	}
-	pkg := writeFiles(t, map[string]string{
+	pkg := pkgFromFiles(t, map[string]string{
 		"a.go": `package p
 
 type Foo struct{}
@@ -421,11 +428,11 @@ func (f *Foo) A() string { return fmt.Sprint("A") }
 	if err != nil {
 		t.Fatalf("violations remaining:\n%s\nerr: %v", joinViolations(vs), err)
 	}
-	out := read(t, filepath.Join(dirOf(t, pkg), "a.go"))
+	out := read(t, filepath.Join(pkg.Dir, "a.go"))
 	if !strings.Contains(out, `"fmt"`) {
 		t.Fatalf("a.go is missing the fmt import:\n%s", out)
 	}
-	if out := read(t, filepath.Join(dirOf(t, pkg), "b.go")); strings.Contains(out, `"fmt"`) {
+	if out := read(t, filepath.Join(pkg.Dir, "b.go")); strings.Contains(out, `"fmt"`) {
 		t.Fatalf("b.go still imports fmt:\n%s", out)
 	}
 }
@@ -479,26 +486,7 @@ func TestApplyFixInvalid(t *testing.T) {
 	}
 }
 
-func TestContentsInvalid(t *testing.T) {
-	f := &Fix{SrcFile: filepath.Join(t.TempDir(), "a.go"), SrcStart: 1, SrcEnd: 2, DstFile: "a.go", DstLine: 1}
-	if _, err := f.Contents(); err == nil {
-		t.Error("expected a format error")
-	}
-}
-
-// writeFiles writes the sources and changes into their directory.
-func writeFiles(t *testing.T, files map[string]string) Package {
-	t.Helper()
-	return pkgFromFiles(t, files)
-}
-
-func dirOf(t *testing.T, pkg Package) string {
-	t.Helper()
-	return pkg.Dir
-}
-
 func wantFiles(t *testing.T, dir string, want map[string]string) {
-	t.Helper()
 	names := make([]string, 0, len(want))
 	for name := range want {
 		names = append(names, name)
@@ -512,7 +500,6 @@ func wantFiles(t *testing.T, dir string, want map[string]string) {
 }
 
 func read(t *testing.T, path string) string {
-	t.Helper()
 	out, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

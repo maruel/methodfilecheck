@@ -50,17 +50,23 @@ func FixPackage(pkg Package) ([]Violation, error) {
 		seen[state] = struct{}{}
 		// Apply every fix whose files no other applied fix touches this pass;
 		// line numbers of untouched files stay valid.
-		used := map[string]bool{}
+		used := map[string]struct{}{}
 		applied := 0
 		for i := range vs {
 			fix := vs[i].Fix
-			if fix == nil || used[fix.SrcFile] || used[fix.DstFile] {
+			if fix == nil {
+				continue
+			}
+			if _, ok := used[fix.SrcFile]; ok {
+				continue
+			}
+			if _, ok := used[fix.DstFile]; ok {
 				continue
 			}
 			if err := applyFix(fix); err != nil {
 				return vs, err
 			}
-			used[fix.SrcFile], used[fix.DstFile] = true, true
+			used[fix.SrcFile], used[fix.DstFile] = struct{}{}, struct{}{}
 			for _, p := range []string{fix.SrcFile, fix.DstFile} {
 				if !slices.Contains(touched, p) {
 					touched = append(touched, p)
