@@ -98,6 +98,70 @@ package p
 func (f *Foo) A() {}
 `,
 			}},
+			{"typed constants and functions returning the type between type and methods", map[string]string{"a.go": `package p
+
+type Version uint8
+
+const V2 Version = 2
+
+const (
+	V3 Version = iota + 3
+	V4
+)
+
+var defaultVersion Version = V2
+
+func Versions() []Version { return nil }
+
+func (v Version) String() string { return "" }
+`}},
+			{"typed constant conversions and composite literals between type and methods", map[string]string{"a.go": `package p
+
+type Kind uint8
+
+const (
+	K1 = Kind(1)
+	K2
+)
+
+func (k Kind) String() string { return "" }
+
+type Version struct{ n int }
+
+var defaultVersion = Version{n: 2}
+
+func (v Version) String() string { return "" }
+`}},
+			{"function returning an array of the type between type and methods", map[string]string{"a.go": `package p
+
+type Version uint8
+
+func Pair() [2]Version { return [2]Version{} }
+
+func (v Version) String() string { return "" }
+`}},
+			{"generic function returning its type parameter", map[string]string{
+				"a.go": `package p
+
+type E struct{}
+
+func (E) M() {}
+`,
+				"b.go": `package p
+
+func First[E any](s []E) E { return s[0] }
+`,
+			}},
+			{"constructor in other file of a type without methods", map[string]string{
+				"a.go": `package p
+
+type Foo struct{}
+`,
+				"b.go": `package p
+
+func newFoo() *Foo { return nil }
+`,
+			}},
 			{"xtest package separate", map[string]string{
 				"a.go": `package p
 
@@ -254,6 +318,48 @@ func (f *Foo) B() {}
 				[]string{"a.go:11: method Foo.B: move after a.go:5 to keep Foo methods contiguous"},
 			},
 			{
+				"constructor in other file",
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+					"b.go": `package p
+
+func newFoo() *Foo { return nil }
+`,
+				},
+				[]string{"b.go:3: constructor newFoo for Foo: move after a.go:3 (before Foo methods)"},
+			},
+			{
+				"method block around its own type",
+				map[string]string{"a.go": `package p
+
+func (f *Foo) A() {}
+
+type Foo struct{}
+
+func NewFoo() *Foo { return nil }
+
+func (f *Foo) B() {}
+`},
+				[]string{"a.go:3: method Foo.A: type declared at line 5 is separated from its first method; keep the type, its constructors, and its complete method block together"},
+			},
+			{
+				"untyped constant between type and methods",
+				map[string]string{"a.go": `package p
+
+type Version uint8
+
+const max = 3
+
+func (v Version) String() string { return "" }
+`},
+				[]string{"a.go:7: method Version.String: type declared at line 3 is separated from its first method; keep the type, its constructors, and its complete method block together"},
+			},
+			{
 				"interleaved exported above unexported run",
 				map[string]string{"a.go": `package p
 
@@ -368,6 +474,58 @@ func (f *Foo) B() {}
 	}
 	if vs := CheckSyntax(fset, append([]*ast.File{f}, gen)); len(vs) != 0 {
 		t.Fatalf("got %v", vs)
+	}
+	// A test variant holds the package and its test files. Test-only methods
+	// and constructors on a package type stay in their _test.go file as long as
+	// the methods are contiguous there.
+	test, err := parser.ParseFile(fset, filepath.Join(t.TempDir(), "a_test.go"), `package p
+
+func newTestFoo() *Foo { return nil }
+
+func (f *Foo) c() {}
+
+func (f *Foo) d() {}
+
+type helper struct{}
+
+func (h *helper) e() {}
+`, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := CheckSyntax(fset, []*ast.File{f, test}); len(vs) != 0 {
+		t.Fatalf("got %v", vs)
+	}
+	interleavedPath := filepath.Join(t.TempDir(), "b_test.go")
+	interleaved, err := parser.ParseFile(fset, interleavedPath, `package p
+
+func (f *Foo) c() {}
+
+type helper struct{}
+
+func (h *helper) e() {}
+
+func (f *Foo) d() {}
+`, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Test-only methods do not pull the package's constructors to the type.
+	ctor, err := parser.ParseFile(fset, filepath.Join(t.TempDir(), "c.go"), "package p\n\nfunc newFoo() *Foo { return nil }\n", parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare, err := parser.ParseFile(fset, filepath.Join(t.TempDir(), "d.go"), "package p\n\ntype Foo struct{}\n", parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vs := CheckSyntax(fset, []*ast.File{bare, ctor, test}); len(vs) != 0 {
+		t.Fatalf("got %v", vs)
+	}
+	vs := CheckSyntax(fset, []*ast.File{f, interleaved})
+	want := "method Foo.d: move after " + interleavedPath + ":3 to keep Foo methods contiguous"
+	if len(vs) != 1 || vs[0].File != interleavedPath || vs[0].Line != 9 || vs[0].Message != want {
+		t.Fatalf("got %v, want line 9: %s", vs, want)
 	}
 }
 

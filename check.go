@@ -69,6 +69,7 @@ type file struct {
 	path    string // absolute, cleaned
 	f       *ast.File
 	guarded bool // carries a //go:build constraint
+	test    bool // a _test.go file
 }
 
 func newFile(fset *token.FileSet, f *ast.File) *file {
@@ -77,12 +78,13 @@ func newFile(fset *token.FileSet, f *ast.File) *file {
 		path:    cleanPath(fset.Position(f.Pos()).Filename),
 		f:       f,
 		guarded: hasBuildConstraint(f),
+		test:    strings.HasSuffix(fset.Position(f.Pos()).Filename, "_test.go"),
 	}
 }
 
 // run is a maximal sequence of methods with the same receiver in one file.
-// Free functions and constructors do not split a run; only another receiver's
-// methods do.
+// Free functions and constructors do not split a run; another receiver's
+// methods and the receiver's own type declaration do.
 type run struct {
 	receiver string
 	file     *file
@@ -94,11 +96,11 @@ type run struct {
 	lastExp  int           // end line of the last exported method, 0 if none
 }
 
-// typeDecl is a declared type with the constructors that directly follow it.
+// typeDecl is a declared type with the companions that directly follow it.
 type typeDecl struct {
 	file    *file
 	line    int // line of the type spec
-	endLine int // end line of the type and its directly following constructors
+	endLine int // end line of the type and its directly following companions
 }
 
 // block summarizes a receiver's methods within one file, enough to pick a
@@ -119,9 +121,18 @@ func checkGroup(files []*file) []Violation {
 	var runs []*run
 	for _, src := range files {
 		collectTypes(src, types)
-		rs := collectRuns(src)
+	}
+	methods := map[string]struct{}{}
+	for _, src := range files {
+		rs := collectRuns(src, types)
 		runsByFile[src] = rs
 		runs = append(runs, rs...)
+		for _, r := range rs {
+			// Test-only methods do not tie the package's constructors to the type.
+			if t := types[r.receiver]; !r.file.test || t != nil && t.file.test {
+				methods[r.receiver] = struct{}{}
+			}
+		}
 	}
 	blocks := map[string]*block{}
 	for _, r := range runs {
@@ -141,22 +152,27 @@ func checkGroup(files []*file) []Violation {
 	var vs []Violation
 	for _, src := range files {
 		vs = append(vs, checkAdjacency(src, types, runsByFile[src])...)
-		vs = append(vs, checkConstructors(src, types, runsByFile[src])...)
-		vs = append(vs, checkInterleaved(src, runsByFile[src])...)
+		vs = append(vs, checkConstructors(src, types, runsByFile[src], methods)...)
+		vs = append(vs, checkInterleaved(src, types, runsByFile[src])...)
 	}
 	for _, r := range runs {
-		t := types[r.receiver]
-		if t == nil || t.file == r.file || t.file.guarded || r.file.guarded {
-			continue
+		if t := types[r.receiver]; movable(r.file, t) {
+			vs = append(vs, *crossFileViolation(r, t, blocks[r.receiver+"\x00"+t.file.path]))
 		}
-		vs = append(vs, *crossFileViolation(r, t, blocks[r.receiver+"\x00"+t.file.path]))
 	}
 	return vs
 }
 
+// movable reports whether a declaration in src belonging to type t declared in
+// another file must move to t's file. Files with build constraints are only
+// checked against themselves, and test-only code stays in its _test.go file.
+func movable(src *file, t *typeDecl) bool {
+	return t != nil && t.file != src && !t.file.guarded && !src.guarded && (!src.test || t.file.test)
+}
+
 // checkAdjacency reports each receiver whose first method in src does not
-// directly follow the type declaration and its constructors, and fixes it by
-// moving the receiver's first run right below the type's constructors.
+// directly follow the type declaration and its companions, and fixes it by
+// moving the receiver's first run right below the type's companions.
 func checkAdjacency(src *file, types map[string]*typeDecl, runs []*run) []Violation {
 	typeIndexes := map[string]int{}
 	typeLines := map[string]int{}
@@ -193,7 +209,7 @@ func checkAdjacency(src *file, types map[string]*typeDecl, runs []*run) []Violat
 		}
 		seen[receiver] = struct{}{}
 		typeIndex, ok := typeIndexes[receiver]
-		if !ok || i > typeIndex && onlyConstructors(src.f.Decls[typeIndex+1:i], receiver) {
+		if !ok || i > typeIndex && onlyCompanions(src.f.Decls[typeIndex+1:i], receiver) {
 			continue
 		}
 		v := Violation{
@@ -219,12 +235,23 @@ func checkAdjacency(src *file, types map[string]*typeDecl, runs []*run) []Violat
 	return vs
 }
 
-// checkConstructors reports each constructor of a type that sits after the
-// type's first method in the same file, and fixes it by moving it directly
-// below the type declaration and its leading constructors. Constructors keep
-// their doc comment and stay ahead of the methods, the way funcorder orders
-// them, so fixing stays compatible with funcorder-enabled projects.
-func checkConstructors(src *file, types map[string]*typeDecl, runs []*run) []Violation {
+// checkConstructors reports each constructor of a type with methods that sits
+// in another file than the type, or after the type's first method in the
+// type's file, and fixes it by moving it directly below the type declaration
+// and its leading companions. Constructors keep their doc comment and stay
+// ahead of the methods, the way funcorder orders them, so fixing stays
+// compatible with funcorder-enabled projects. methods holds the receivers that
+// have methods in the package group, test-only methods excluded.
+//
+// TODO: a constructor above its type in the type's file is accepted however
+// far it sits from the type, because only constructors after the type's first
+// method are reported. A probe with NewFoo, unrelated declarations, then type
+// Foo and its methods reports nothing, which contradicts keeping a type, its
+// constructors and its methods together; the behavior predates the
+// cross-file constructor rule. Report such a constructor and move it below
+// the type's leading companions, then sweep the consumer repositories for the
+// new findings.
+func checkConstructors(src *file, types map[string]*typeDecl, runs []*run, methods map[string]struct{}) []Violation {
 	firstRun := map[string]*run{}
 	for _, r := range runs {
 		if firstRun[r.receiver] == nil {
@@ -242,16 +269,22 @@ func checkConstructors(src *file, types map[string]*typeDecl, runs []*run) []Vio
 			continue
 		}
 		t, ok := types[name]
-		if !ok || t.file != src {
+		if !ok {
 			continue
 		}
-		r := firstRun[name]
-		if r == nil || src.fset.Position(fn.Pos()).Line < r.first {
+		line := src.fset.Position(fn.Pos()).Line
+		if t.file == src {
+			// A constructor among the type's leading companions is in place even
+			// when a method sits above the type: checkAdjacency moves that one.
+			if r := firstRun[name]; r == nil || line < r.first || t.line <= line && line <= t.endLine {
+				continue
+			}
+		} else if _, ok := methods[name]; !ok || !movable(src, t) {
 			continue
 		}
 		vs = append(vs, Violation{
 			File: src.path,
-			Line: src.fset.Position(fn.Pos()).Line,
+			Line: line,
 			Pos:  fn.Pos(),
 			Message: fmt.Sprintf("constructor %s for %s: move after %s:%d (before %s methods)",
 				fn.Name.Name, name, rel(t.file.path), t.endLine, name),
@@ -278,14 +311,19 @@ func docStart(fset *token.FileSet, fn *ast.FuncDecl) int {
 
 // checkInterleaved reports each receiver run that reopens after another
 // receiver's methods in the same file, and fixes it by moving the reopening
-// run next to the previous run of the same receiver.
-func checkInterleaved(src *file, runs []*run) []Violation {
+// run next to the previous run of the same receiver. A run reopening after
+// the receiver's own type declaration is left to checkAdjacency, which moves
+// the earlier run below the type.
+func checkInterleaved(src *file, types map[string]*typeDecl, runs []*run) []Violation {
 	prev := map[string]*run{}
 	var vs []Violation
 	for _, r := range runs {
 		p := prev[r.receiver]
 		prev[r.receiver] = r
 		if p == nil {
+			continue
+		}
+		if t := types[r.receiver]; t != nil && t.file == src && p.end < t.line && t.line < r.first {
 			continue
 		}
 		fix := &Fix{SrcFile: r.file.path, SrcStart: r.start, SrcEnd: r.end, DstFile: p.file.path}
@@ -313,7 +351,7 @@ func checkInterleaved(src *file, runs []*run) []Violation {
 	return vs
 }
 
-// collectTypes records each type declared in src, along with the constructors
+// collectTypes records each type declared in src, along with the companions
 // that directly follow it.
 func collectTypes(src *file, types map[string]*typeDecl) {
 	for i, decl := range src.f.Decls {
@@ -328,7 +366,7 @@ func collectTypes(src *file, types map[string]*typeDecl) {
 			}
 			end := src.fset.Position(gen.End()).Line // covers the closing paren of a grouped decl
 			for _, next := range src.f.Decls[i+1:] {
-				if constructedType(next) != ts.Name.Name {
+				if companionType(next) != ts.Name.Name {
 					break
 				}
 				end = src.fset.Position(next.End()).Line
@@ -339,10 +377,14 @@ func collectTypes(src *file, types map[string]*typeDecl) {
 }
 
 // collectRuns splits the methods of src into maximal same-receiver runs.
-func collectRuns(src *file) []*run {
+func collectRuns(src *file, types map[string]*typeDecl) []*run {
 	var runs []*run
 	var current *run
 	for _, decl := range src.f.Decls {
+		if current != nil && declaresType(src, decl, types[current.receiver]) {
+			current = nil
+			continue
+		}
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 {
 			continue
@@ -369,24 +411,104 @@ func collectRuns(src *file) []*run {
 	return runs
 }
 
-// onlyConstructors reports whether every decl constructs type name.
-func onlyConstructors(decls []ast.Decl, name string) bool {
+// declaresType reports whether decl in src is the declaration of t.
+func declaresType(src *file, decl ast.Decl, t *typeDecl) bool {
+	gen, ok := decl.(*ast.GenDecl)
+	return ok && gen.Tok == token.TYPE && t != nil && t.file == src &&
+		src.fset.Position(gen.Pos()).Line <= t.line && t.line <= src.fset.Position(gen.End()).Line
+}
+
+// onlyCompanions reports whether every decl is a companion of type name.
+func onlyCompanions(decls []ast.Decl, name string) bool {
 	for _, d := range decls {
-		if constructedType(d) != name {
+		if companionType(d) != name {
 			return false
 		}
 	}
 	return true
 }
 
+// companionType returns T when decl may sit between type T and its methods:
+// a free function whose first result is T, *T, []T or [N]T, or a const or var
+// declaration whose specs all have type T. A const spec without type and value
+// repeats the previous spec. It returns "" otherwise.
+func companionType(decl ast.Decl) string {
+	gen, ok := decl.(*ast.GenDecl)
+	if !ok {
+		return resultName(decl, elemTypeName)
+	}
+	if gen.Tok != token.CONST && gen.Tok != token.VAR {
+		return ""
+	}
+	name := ""
+	for _, spec := range gen.Specs {
+		vs := spec.(*ast.ValueSpec) //nolint:forcetypeassert // A const or var declaration contains only value specs.
+		if gen.Tok == token.CONST && vs.Type == nil && len(vs.Values) == 0 && name != "" {
+			continue
+		}
+		n := valueSpecType(vs)
+		if n == "" || name != "" && n != name {
+			return ""
+		}
+		name = n
+	}
+	return name
+}
+
+// valueSpecType returns T when the const or var spec declares type T or
+// every value is a conversion T(x) or a composite literal T{...}, and ""
+// otherwise. A call of a function cannot pass for a conversion: a function
+// and a type of the package never share a name.
+func valueSpecType(vs *ast.ValueSpec) string {
+	if vs.Type != nil {
+		return receiverTypeName(vs.Type)
+	}
+	name := ""
+	for _, v := range vs.Values {
+		n := ""
+		switch v := v.(type) {
+		case *ast.CallExpr:
+			if id, ok := v.Fun.(*ast.Ident); ok && len(v.Args) == 1 {
+				n = id.Name
+			}
+		case *ast.CompositeLit:
+			if v.Type != nil {
+				n = receiverTypeName(v.Type)
+			}
+		}
+		if n == "" || name != "" && n != name {
+			return ""
+		}
+		name = n
+	}
+	return name
+}
+
 // constructedType returns T when decl is a free function whose first result
 // is T or *T, and "" otherwise.
 func constructedType(decl ast.Decl) string {
+	return resultName(decl, receiverTypeName)
+}
+
+// resultName returns the type name that nameOf finds in the first result of
+// the free function decl. It returns "" when decl is not a free function with
+// results, or the name is one of its type parameters.
+func resultName(decl ast.Decl, nameOf func(ast.Expr) string) string {
 	fn, ok := decl.(*ast.FuncDecl)
 	if !ok || fn.Recv != nil || fn.Type.Results == nil || len(fn.Type.Results.List) == 0 {
 		return ""
 	}
-	return receiverTypeName(fn.Type.Results.List[0].Type)
+	name := nameOf(fn.Type.Results.List[0].Type)
+	if fn.Type.TypeParams != nil {
+		for _, field := range fn.Type.TypeParams.List {
+			for _, id := range field.Names {
+				if id.Name == name {
+					return ""
+				}
+			}
+		}
+	}
+	return name
 }
 
 func hasBuildConstraint(f *ast.File) bool {
@@ -398,6 +520,15 @@ func hasBuildConstraint(f *ast.File) bool {
 		}
 	}
 	return false
+}
+
+// elemTypeName returns T for T or *T, as is or as slice or array elements, and
+// "" for other types.
+func elemTypeName(expr ast.Expr) string {
+	if a, ok := expr.(*ast.ArrayType); ok {
+		return elemTypeName(a.Elt)
+	}
+	return receiverTypeName(expr)
 }
 
 func receiverTypeName(expr ast.Expr) string {

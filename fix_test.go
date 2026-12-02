@@ -272,6 +272,61 @@ func (f *Foo) A() {}
 func NewBar() *Bar { return nil }
 `},
 			},
+			{
+				"constructor in other file",
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+					"b.go": `package p
+
+// newFoo builds a Foo.
+func newFoo() *Foo { return nil }
+`,
+				},
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+
+// newFoo builds a Foo.
+func newFoo() *Foo { return nil }
+
+func (f *Foo) A() {}
+`,
+					"b.go": `package p
+`,
+				},
+			},
+			{
+				// Minimized from a configuration file where a method of a type
+				// preceded the type declaration and the rest of the methods
+				// followed it: the moved run enclosed its own destination.
+				"method block around its own type",
+				map[string]string{"a.go": `package p
+
+func (f *Foo) A() {}
+
+type Foo struct{}
+
+func NewFoo() *Foo { return nil }
+
+func (f *Foo) B() {}
+`},
+				map[string]string{"a.go": `package p
+
+type Foo struct{}
+
+func NewFoo() *Foo { return nil }
+
+func (f *Foo) A() {}
+
+func (f *Foo) B() {}
+`},
+			},
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
@@ -294,10 +349,117 @@ func NewBar() *Bar { return nil }
 
 func TestFix(t *testing.T) {
 	t.Run("Contents", func(t *testing.T) {
-		f := &Fix{SrcFile: filepath.Join(t.TempDir(), "a.go"), SrcStart: 1, SrcEnd: 2, DstFile: "a.go", DstLine: 1}
-		if _, err := f.Contents(); err == nil {
-			t.Error("expected a format error")
-		}
+		t.Run("valid", func(t *testing.T) {
+			// The destination gets the imports the moved method uses, aliases
+			// included, and only those; goimports cannot infer an alias.
+			pkg := pkgFromFiles(t, map[string]string{
+				"a.go": `package p
+
+import "fmt"
+
+type Foo struct{}
+
+func (f *Foo) A() string { return fmt.Sprint() }
+`,
+				"b.go": `package p
+
+import (
+	"os"
+	"strings"
+
+	fooapi "example.com/foo/api"
+	yaml "gopkg.in/yaml.v3"
+)
+
+func (f *Foo) B(os fooapi.Option) string {
+	_ = yaml.Marshal
+	return strings.Repeat(fmt.Sprint(os.Name), 2)
+}
+
+func helper() { os.Exit(0) }
+`,
+			})
+			vs, err := Check(pkg)
+			if err != nil || len(vs) != 1 {
+				t.Fatalf("got %v, %v", vs, err)
+			}
+			got, err := vs[0].Fix.Contents()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// goimports regroups the standard library imports afterwards.
+			want := `package p
+
+import (
+	fooapi "example.com/foo/api"
+	"fmt"
+	yaml "gopkg.in/yaml.v3"
+	"strings"
+)
+
+type Foo struct{}
+
+func (f *Foo) A() string { return fmt.Sprint() }
+
+func (f *Foo) B(os fooapi.Option) string {
+	_ = yaml.Marshal
+	return strings.Repeat(fmt.Sprint(os.Name), 2)
+}
+`
+			if g := string(got[filepath.Join(pkg.Dir, "a.go")]); g != want {
+				t.Fatalf("got:\n%s\nwant:\n%s", g, want)
+			}
+		})
+		t.Run("error", func(t *testing.T) {
+			f := &Fix{SrcFile: filepath.Join(t.TempDir(), "a.go"), SrcStart: 1, SrcEnd: 2, DstFile: "a.go", DstLine: 1}
+			if _, err := f.Contents(); err == nil {
+				t.Error("expected a read error")
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "a.go")
+			if err := os.WriteFile(path, []byte("package p\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dst := filepath.Join(dir, "b.go")
+			if err := os.WriteFile(dst, []byte("package p\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range []Fix{
+				{SrcFile: path, SrcStart: 5, SrcEnd: 6, DstFile: path, DstLine: 1},
+				{SrcFile: path, SrcStart: 2, SrcEnd: 1, DstFile: path, DstLine: 1},
+				// Inserting before the package clause does not parse.
+				{SrcFile: path, SrcStart: 1, SrcEnd: 1, DstFile: dst, DstLine: 0},
+			} {
+				if _, err := f.Contents(); err == nil {
+					t.Errorf("%+v: expected an error", f)
+				}
+			}
+			// The destination imports another package under the name the moved
+			// code uses.
+			pkg := pkgFromFiles(t, map[string]string{
+				"a.go": `package p
+
+import api "example.com/bar/api"
+
+type Foo struct{}
+
+var _ api.Option
+`,
+				"b.go": `package p
+
+import api "example.com/foo/api"
+
+func (f *Foo) B(o api.Option) {}
+`,
+			})
+			vs, err := Check(pkg)
+			if err != nil || len(vs) != 1 {
+				t.Fatalf("got %v, %v", vs, err)
+			}
+			if _, err := vs[0].Fix.Contents(); err == nil || !strings.Contains(err.Error(), `moved code uses api from "example.com/foo/api"`) {
+				t.Fatalf("got %v", err)
+			}
+		})
 	})
 	t.Run("LineEdit", func(t *testing.T) {
 		// For every same-file fix, splicing the LineEdit ranges into the file must
@@ -406,6 +568,270 @@ func (b *Bar) A() {}
 	}
 }
 
+func TestFixPackageWithoutGoimports(t *testing.T) {
+	// Without goimports the fixer alone keeps both files compiling: the
+	// destination gains the imports the moved code uses, aliases included, and
+	// the source drops those it no longer uses.
+	t.Setenv("PATH", t.TempDir())
+	pkg := pkgFromFiles(t, map[string]string{
+		"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+		"b.go": `package p
+
+import (
+	"os"
+	"strings"
+
+	fooapi "example.com/foo/api"
+)
+
+func (f *Foo) B(o fooapi.Option) string { return strings.ToUpper(o.Name) }
+
+func helper() string { return strings.ToUpper(os.Args[0]) }
+`,
+	})
+	vs, err := FixPackage(pkg)
+	if err != nil {
+		t.Fatalf("violations remaining:\n%s\nerr: %v", joinViolations(vs), err)
+	}
+	wantFiles(t, pkg.Dir, map[string]string{
+		"a.go": `package p
+
+import (
+	fooapi "example.com/foo/api"
+	"strings"
+)
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+
+func (f *Foo) B(o fooapi.Option) string { return strings.ToUpper(o.Name) }
+`,
+		"b.go": `package p
+
+import (
+	"os"
+	"strings"
+)
+
+func helper() string { return strings.ToUpper(os.Args[0]) }
+`,
+	})
+}
+
+func TestFixPackageEmbedWithoutGoimports(t *testing.T) {
+	// A moved //go:embed variable needs the embed import in the destination,
+	// and the source keeps it while one of its directives remains. The
+	// destination's unrelated blank import does not clash.
+	t.Setenv("PATH", t.TempDir())
+	pkg := pkgFromFiles(t, map[string]string{
+		"a.go": `package p
+
+import _ "net/http/pprof"
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+		"b.go": `package p
+
+import _ "embed"
+
+func (f *Foo) B() string { return data }
+
+//go:embed b.go
+var data string
+
+func (f *Foo) C() {}
+
+//go:embed a.go
+var other string
+`,
+		"c.go": `package p
+
+import _ "embed"
+
+type Bar struct{}
+`,
+		"d.go": `package p
+
+import _ "embed"
+
+func (b *Bar) D() string { return text }
+
+//go:embed d.go
+var text string
+
+func (b *Bar) E() {}
+`,
+		// The source keeps a directive but no use of the embed name, by name
+		// or alias: its import becomes blank.
+		"e.go": `package p
+
+type Baz struct{}
+`,
+		"f.go": `package p
+
+import "embed"
+
+func (z *Baz) F() {}
+
+//go:embed e.go
+var files embed.FS
+
+func (z *Baz) G() {}
+
+//go:embed f.go
+var single string
+`,
+		"g.go": `package p
+
+type Qux struct{}
+`,
+		"h.go": `package p
+
+import em "embed"
+
+func (q *Qux) H() {}
+
+//go:embed g.go
+var aliased em.FS
+
+func (q *Qux) I() {}
+
+//go:embed h.go
+var aliasedSingle string
+`,
+	})
+	vs, err := FixPackage(pkg)
+	if err != nil {
+		t.Fatalf("violations remaining:\n%s\nerr: %v", joinViolations(vs), err)
+	}
+	wantFiles(t, pkg.Dir, map[string]string{
+		"a.go": `package p
+
+import (
+	_ "embed"
+	_ "net/http/pprof"
+)
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+
+func (f *Foo) B() string { return data }
+
+//go:embed b.go
+var data string
+
+func (f *Foo) C() {}
+`,
+		"b.go": `package p
+
+import _ "embed"
+
+//go:embed a.go
+var other string
+`,
+		"c.go": `package p
+
+import _ "embed"
+
+type Bar struct{}
+
+func (b *Bar) D() string { return text }
+
+//go:embed d.go
+var text string
+
+func (b *Bar) E() {}
+`,
+		"d.go": `package p
+`,
+		"e.go": `package p
+
+import "embed"
+
+type Baz struct{}
+
+func (z *Baz) F() {}
+
+//go:embed e.go
+var files embed.FS
+
+func (z *Baz) G() {}
+`,
+		"f.go": `package p
+
+import _ "embed"
+
+//go:embed f.go
+var single string
+`,
+		"g.go": `package p
+
+import em "embed"
+
+type Qux struct{}
+
+func (q *Qux) H() {}
+
+//go:embed g.go
+var aliased em.FS
+
+func (q *Qux) I() {}
+`,
+		"h.go": `package p
+
+import _ "embed"
+
+//go:embed h.go
+var aliasedSingle string
+`,
+	})
+}
+
+func TestFixPackageImportClash(t *testing.T) {
+	// The second fix of the pass clashes on the import name api; the first
+	// fix of the pass must not be written either.
+	files := map[string]string{
+		"a.go": `package p
+
+import api "strings"
+
+type Foo struct{}
+
+var _ = api.ToUpper
+`,
+		"a1.go": `package p
+
+import "strings"
+
+func (b *Bar) X() string { return strings.ToUpper("") }
+`,
+		"a2.go": `package p
+
+type Bar struct{}
+`,
+		"b.go": `package p
+
+import api "bytes"
+
+func (f *Foo) B() { _ = api.ToUpper }
+`,
+	}
+	pkg := pkgFromFiles(t, files)
+	if _, err := FixPackage(pkg); err == nil || !strings.Contains(err.Error(), `moved code uses api from "bytes", the file imports it from "strings"`) {
+		t.Fatalf("got %v", err)
+	}
+	wantFiles(t, pkg.Dir, files)
+}
+
 func TestFixPackageImports(t *testing.T) {
 	if _, err := exec.LookPath("goimports"); err != nil {
 		t.Skip("goimports is not installed")
@@ -453,36 +879,6 @@ func TestRunGoimports(t *testing.T) {
 	}
 	if err := runGoimports(nil); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestApplyFixInvalid(t *testing.T) {
-	if err := applyFix(&Fix{SrcFile: filepath.Join(t.TempDir(), "nope.go"), SrcStart: 1, SrcEnd: 1, DstFile: "x.go", DstLine: 1}); err == nil {
-		t.Error("expected a read error")
-	}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "a.go")
-	if err := os.WriteFile(path, []byte("package p\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cases := []Fix{
-		{SrcFile: path, SrcStart: 5, SrcEnd: 6, DstFile: path, DstLine: 1},
-		{SrcFile: path, SrcStart: 2, SrcEnd: 1, DstFile: path, DstLine: 1},
-	}
-	for _, f := range cases {
-		if err := applyFix(&f); err == nil {
-			t.Errorf("%+v: expected an error", f)
-		}
-	}
-	// Moving to a file that does not parse after the edit fails without
-	// touching the destination.
-	dst := filepath.Join(dir, "b.go")
-	if err := os.WriteFile(dst, []byte("package p\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f := Fix{SrcFile: path, SrcStart: 1, SrcEnd: 1, DstFile: dst, DstLine: 0}
-	if err := applyFix(&f); err == nil {
-		t.Error("inserting before the package clause should fail")
 	}
 }
 

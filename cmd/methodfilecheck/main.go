@@ -4,8 +4,7 @@
 
 // Command methodfilecheck reports methods whose receiver type is declared in
 // another source file in the same package, and method blocks interleaved with
-// other declarations. Constructors, free functions whose first result is T or
-// *T, may sit between type T and its methods.
+// other declarations. The package documentation states the complete rules.
 //
 // Usage: methodfilecheck [-fix] [patterns...]
 package main

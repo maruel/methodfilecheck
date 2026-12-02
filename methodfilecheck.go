@@ -5,8 +5,11 @@
 // Package methodfilecheck reports methods whose receiver type is declared in
 // another source file in the same package, and method blocks interleaved with
 // other declarations. Constructors — free functions whose first result is T or
-// *T — may sit between type T and its methods, and must come before T's first
-// method so that the type, its constructors, and its methods stay together.
+// *T — must live in T's file before T's first method when T has methods, so
+// that the type, its constructors, and its methods stay together. They and
+// T's other companions, functions whose first result is []T or [N]T and const
+// or var declarations of type T, may sit between type T and its methods.
+// Test-only methods and constructors stay in their _test.go file.
 //
 // Violations come with a [Fix] that moves the misplaced block of code, so the
 // whole check is auto-fixable with [Fix].

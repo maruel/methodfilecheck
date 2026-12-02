@@ -11,12 +11,21 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/format"
+	"go/parser"
+	"go/token"
+	"maps"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
+
+	"golang.org/x/tools/go/ast/astutil"
 )
 
 // maxFixPasses bounds the fix loop. Each pass applies every fix whose files do
@@ -26,19 +35,27 @@ const maxFixPasses = 128
 
 // FixPackage reorders the package files on disk until [Check] reports no violation.
 // It returns the violations that remain when it cannot make progress. Each
-// moved block keeps its doc comment, the edited files are rewritten gofmt
-// clean, and goimports is run on them when available so imports follow the
-// moved code.
-func FixPackage(pkg Package) ([]Violation, error) {
+// moved block keeps its doc comment and the edited files are rewritten gofmt
+// clean. The destination gets the import specs that the moved code uses:
+// aliased imports, unaliased imports whose package name is the one goimports
+// assumes from the import path, and the embed import for a //go:embed
+// directive. The source drops those specs once unused. Imports outside these
+// cases, dot imports and cgo preambles included, are left to goimports, which
+// runs on the edited files when available, on every return path, and also
+// regroups the imports. A pass computes all its edits before writing any, so
+// an edit that fails leaves the files of its pass untouched.
+func FixPackage(pkg Package) (vs []Violation, err error) {
 	var touched []string
+	defer func() {
+		err = errors.Join(err, runGoimports(touched))
+	}()
 	seen := map[string]struct{}{}
 	for range maxFixPasses {
-		vs, err := Check(pkg)
-		if err != nil {
+		if vs, err = Check(pkg); err != nil {
 			return nil, err
 		}
 		if len(vs) == 0 {
-			return nil, runGoimports(touched)
+			return nil, nil
 		}
 		state, err := hashPackage(pkg)
 		if err != nil {
@@ -50,36 +67,41 @@ func FixPackage(pkg Package) ([]Violation, error) {
 		seen[state] = struct{}{}
 		// Apply every fix whose files no other applied fix touches this pass;
 		// line numbers of untouched files stay valid.
-		used := map[string]struct{}{}
-		applied := 0
+		edits := map[string][]byte{}
 		for i := range vs {
 			fix := vs[i].Fix
 			if fix == nil {
 				continue
 			}
-			if _, ok := used[fix.SrcFile]; ok {
+			if _, ok := edits[fix.SrcFile]; ok {
 				continue
 			}
-			if _, ok := used[fix.DstFile]; ok {
+			if _, ok := edits[fix.DstFile]; ok {
 				continue
 			}
-			if err := applyFix(fix); err != nil {
+			contents, err := fix.Contents()
+			if err != nil {
 				return vs, err
 			}
-			used[fix.SrcFile], used[fix.DstFile] = struct{}{}, struct{}{}
-			for _, p := range []string{fix.SrcFile, fix.DstFile} {
-				if !slices.Contains(touched, p) {
-					touched = append(touched, p)
-				}
-			}
-			applied++
+			maps.Copy(edits, contents)
 		}
-		if applied == 0 {
+		if len(edits) == 0 {
 			return vs, errors.New("no fix can be applied; resolve the remaining violations by hand")
 		}
+		for p, content := range edits {
+			mode := os.FileMode(0o644)
+			if info, err := os.Stat(p); err == nil {
+				mode = info.Mode().Perm()
+			}
+			if err := os.WriteFile(p, content, mode); err != nil {
+				return vs, err
+			}
+			if !slices.Contains(touched, p) {
+				touched = append(touched, p)
+			}
+		}
 	}
-	vs, err := Check(pkg)
-	if err != nil {
+	if vs, err = Check(pkg); err != nil {
 		return nil, err
 	}
 	return vs, fmt.Errorf("did not converge after %d fix passes", maxFixPasses)
@@ -99,25 +121,6 @@ func hashPackage(pkg Package) (string, error) {
 		h.Write(src)
 	}
 	return string(h.Sum(nil)), nil
-}
-
-// applyFix moves the block of lines described by fix between the files. The
-// destination file is rewritten gofmt clean or not at all.
-func applyFix(fix *Fix) error {
-	contents, err := fix.Contents()
-	if err != nil {
-		return err
-	}
-	for path, content := range contents {
-		mode := os.FileMode(0o644)
-		if info, err := os.Stat(path); err == nil {
-			mode = info.Mode().Perm()
-		}
-		if err := os.WriteFile(path, content, mode); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // Fix moves a block of lines to make the code pass the check.
@@ -192,11 +195,200 @@ func (fix *Fix) Contents() (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, fix.SrcFile, strings.Join(srcLines, "\n")+"\n", parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+	specs := importsNamed(f, usedNames(fset, f, fix.SrcStart, fix.SrcEnd))
+	if hasEmbed(fset, f, fix.SrcStart, fix.SrcEnd) {
+		specs = append(specs, importSpec{Name: "_", Path: "embed"})
+	}
+	if dst, err = addImports(fix.DstFile, dst, specs); err != nil {
+		return nil, err
+	}
 	src, err := formatLines(fix.SrcFile, slices.Delete(slices.Clone(srcLines), fix.SrcStart-1, fix.SrcEnd))
 	if err != nil {
 		return nil, err
 	}
+	if src, err = pruneImports(fix.SrcFile, src, specs); err != nil {
+		return nil, err
+	}
 	return map[string][]byte{fix.DstFile: dst, fix.SrcFile: src}, nil
+}
+
+// importSpec is an import of a file. Name is the alias, "" when the import
+// has none.
+type importSpec struct {
+	Name string
+	Path string
+}
+
+func newImportSpec(imp *ast.ImportSpec) importSpec {
+	// The parser rejects an import path that does not unquote.
+	p, _ := strconv.Unquote(imp.Path.Value)
+	s := importSpec{Path: p}
+	if imp.Name != nil {
+		s.Name = imp.Name.Name
+	}
+	return s
+}
+
+// localName returns the name the import declares in the file: its alias, or
+// the package name assumed from the import path the way goimports assumes
+// it.
+func (s *importSpec) localName() string {
+	if s.Name != "" {
+		return s.Name
+	}
+	base := path.Base(s.Path)
+	if len(base) > 1 && base[0] == 'v' && strings.Trim(base[1:], "0123456789") == "" && strings.Contains(s.Path, "/") {
+		base = path.Base(path.Dir(s.Path))
+	}
+	base = strings.TrimPrefix(base, "go-")
+	if i := strings.IndexFunc(base, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' }); i >= 0 {
+		base = base[:i]
+	}
+	return base
+}
+
+// usedNames returns the package names that the declarations of f within
+// lines [start, end] reference.
+func usedNames(fset *token.FileSet, f *ast.File, start, end int) map[string]struct{} {
+	used := map[string]struct{}{}
+	for _, d := range f.Decls {
+		if fset.Position(d.Pos()).Line < start || fset.Position(d.End()).Line > end {
+			continue
+		}
+		ast.Inspect(d, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				// The parser resolves identifiers declared in the file and leaves
+				// package names unresolved. go/types' Info.Uses would replace the
+				// deprecated Obj but needs the whole package type-checked.
+				if id, ok := sel.X.(*ast.Ident); ok && id.Obj == nil {
+					used[id.Name] = struct{}{}
+				}
+			}
+			return true
+		})
+	}
+	return used
+}
+
+// importsNamed returns the import specs of f that declare one of names.
+// Blank, dot and cgo imports are skipped. An unaliased import whose package name
+// differs from its assumed name, such as package api at example.com/apiv2,
+// is missed; goimports resolves it.
+func importsNamed(f *ast.File, names map[string]struct{}) []importSpec {
+	var specs []importSpec
+	for _, imp := range f.Imports {
+		s := newImportSpec(imp)
+		// import "C" needs its cgo preamble, which cannot follow.
+		if s.Name == "_" || s.Name == "." || s.Path == "C" {
+			continue
+		}
+		if _, ok := names[s.localName()]; ok {
+			specs = append(specs, s)
+		}
+	}
+	return specs
+}
+
+// addImports adds the import specs missing from the file contents src and
+// returns the result gofmt clean. It fails when the file already declares one
+// of their names for another import path.
+func addImports(name string, src []byte, specs []importSpec) ([]byte, error) {
+	if len(specs) == 0 {
+		return src, nil
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range specs {
+		if present, err := hasImport(f, s); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		} else if !present {
+			astutil.AddNamedImport(fset, f, s.Name, s.Path)
+		}
+	}
+	return formatFile(fset, f)
+}
+
+// pruneImports removes from the file contents src the import specs among
+// specs that its declarations no longer reference, and returns the result
+// gofmt clean. While a //go:embed directive remains, an embed import whose
+// name is no longer referenced becomes the blank import _ "embed".
+// A removed spec's comments follow astutil.DeleteNamedImport, as with
+// goimports: a doc comment stays in the import block and a trailing comment
+// is dropped.
+func pruneImports(name string, src []byte, specs []importSpec) ([]byte, error) {
+	if len(specs) == 0 {
+		return src, nil
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+	end := fset.File(f.Pos()).LineCount()
+	used := usedNames(fset, f, 1, end)
+	embeds := hasEmbed(fset, f, 1, end)
+	for _, s := range specs {
+		if _, ok := used[s.localName()]; ok || s.Path == "embed" && embeds && s.Name == "_" {
+			continue
+		}
+		astutil.DeleteNamedImport(fset, f, s.Name, s.Path)
+		if s.Path == "embed" && embeds {
+			// The remaining directives need the package, not its name.
+			astutil.AddNamedImport(fset, f, "_", "embed")
+		}
+	}
+	return formatFile(fset, f)
+}
+
+// hasEmbed reports whether a //go:embed directive of f sits within lines
+// [start, end]; such a directive requires the embed import.
+func hasEmbed(fset *token.FileSet, f *ast.File, start, end int) bool {
+	for _, g := range f.Comments {
+		for _, c := range g.List {
+			if line := fset.Position(c.Pos()).Line; start <= line && line <= end && strings.HasPrefix(c.Text, "//go:embed ") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func formatFile(fset *token.FileSet, f *ast.File) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := format.Node(&buf, fset, f); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// hasImport reports whether f declares the name of s for its path. It fails
+// when f declares the name for another path.
+func hasImport(f *ast.File, s importSpec) (bool, error) {
+	for _, imp := range f.Imports {
+		have := newImportSpec(imp)
+		if s.Name == "_" {
+			// A blank import only needs its package imported in any form.
+			if have.Path == s.Path {
+				return true, nil
+			}
+			continue
+		}
+		if have.localName() == s.localName() {
+			if have.Path != s.Path {
+				return false, fmt.Errorf("moved code uses %s from %q, the file imports it from %q", s.localName(), s.Path, have.Path)
+			}
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // formatLines validates that the edited lines still parse and returns the file
