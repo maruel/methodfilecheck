@@ -6,4 +6,4 @@ plugins:
   - module: github.com/maruel/commentcheck
     version: v0.1.0
   - module: github.com/maruel/idiomcheck
-    version: v0.1.0
+    version: v0.1.1
