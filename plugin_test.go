@@ -194,4 +194,45 @@ func (f *Foo) B() {}
 	if len(got) != 1 {
 		t.Fatalf("got %q", got)
 	}
+	t.Run("nolinted declaration in run", func(t *testing.T) {
+		// golangci-lint filters a diagnostic by its own line only, so the fix of
+		// the reopening Foo run must not carry the covered C along.
+		dir := t.TempDir()
+		t.Chdir(dir)
+		src := `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+
+type Bar struct{}
+
+func (b *Bar) A() {}
+
+func (f *Foo) B() {}
+
+//nolint:methodfilecheck // Kept here.
+func (f *Foo) C() {}
+`
+		path := filepath.Join(dir, "a.go")
+		write(t, path, src)
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []analysis.Diagnostic
+		pass := &analysis.Pass{
+			Analyzer: &analysis.Analyzer{Name: "methodfilecheck"},
+			Fset:     fset,
+			Files:    []*ast.File{f},
+			Report:   func(d analysis.Diagnostic) { got = append(got, d) },
+		}
+		if _, err := pluginRun(pass); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || !strings.Contains(got[0].Message, "method Foo.B: move after") || len(got[0].SuggestedFixes) != 0 {
+			t.Fatalf("got %+v", got)
+		}
+	})
 }

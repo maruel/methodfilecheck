@@ -162,6 +162,161 @@ type Foo struct{}
 func newFoo() *Foo { return nil }
 `,
 			}},
+			{"codec decoder beside its encoder in another file", map[string]string{
+				"a.go": `package p
+
+type Prefs struct{}
+
+func (p *Prefs) A() {}
+`,
+				"codec.go": `package p
+
+type prefsData struct{}
+
+func prefsToData(p *Prefs) prefsData { return prefsData{} }
+
+func prefsFromData(d prefsData) *Prefs { return nil }
+`,
+			}},
+			{"loader in another file", map[string]string{
+				"a.go": `package p
+
+type Users struct{}
+
+func (u *Users) A() {}
+`,
+				"load.go": `package p
+
+func decodeUsersFile(path string) (*Users, error) { return nil, nil }
+`,
+			}},
+			{"domain-named factory in another file", map[string]string{
+				"a.go": `package p
+
+type Checkout struct{}
+
+func (c *Checkout) A() {}
+`,
+				"git.go": `package p
+
+func DiscoverCheckout(dir string) (*Checkout, error) { return nil, nil }
+
+func Clone(url string) (*Checkout, error) { return nil, nil }
+`,
+			}},
+			{"helper returning the type after its methods and in another file", map[string]string{
+				"a.go": `package p
+
+type ID string
+
+func (id ID) String() string { return string(id) }
+
+func qualifyID(id ID, ns string) ID { return id }
+`,
+				"b.go": `package p
+
+func checkReplay(id ID) ID { return id }
+`,
+			}},
+			{"function named New alone in another file", map[string]string{
+				"a.go": `package p
+
+type Client struct{}
+
+func (c *Client) A() {}
+`,
+				"b.go": `package p
+
+func New() *Client { return nil }
+`,
+			}},
+			{"function returning the type between type and methods", map[string]string{"a.go": `package p
+
+type Foo struct{}
+
+func parseFoo(s string) (Foo, error) { return Foo{}, nil }
+
+func (f *Foo) A() {}
+`}},
+			{"nolint directive with reason above constructor", map[string]string{
+				"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+				"b.go": `package p
+
+// newFoo builds a Foo.
+//
+//nolint:methodfilecheck // Kept beside its only caller.
+func newFoo() *Foo { return nil }
+`,
+			}},
+			{"inline nolint directive on method", map[string]string{
+				"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+				"b.go": `package p
+
+func (f *Foo) B() {} //nolint:gosec,methodfilecheck
+`,
+			}},
+			{"bare nolint directive", map[string]string{
+				"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+				"b.go": `package p
+
+//nolint
+func newFoo() *Foo { return nil }
+`,
+			}},
+			{"bare nolint directive with reason", map[string]string{
+				"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+				"b.go": `package p
+
+//nolint // Kept beside its only caller.
+func newFoo() *Foo { return nil }
+`,
+			}},
+			{"nolint all directive", map[string]string{
+				"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+				"b.go": `package p
+
+//nolint:all
+func newFoo() *Foo { return nil }
+`,
+			}},
+			{"all inside a nolint list", map[string]string{
+				"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+				"b.go": `package p
+
+//nolint:gosec,all // Kept beside its only caller.
+func newFoo() *Foo { return nil }
+`,
+			}},
 			{"xtest package separate", map[string]string{
 				"a.go": `package p
 
@@ -332,6 +487,39 @@ func newFoo() *Foo { return nil }
 `,
 				},
 				[]string{"b.go:3: constructor newFoo for Foo: move after a.go:3 (before Foo methods)"},
+			},
+			{
+				"must constructor in other file",
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+					"b.go": `package p
+
+func MustFoo() Foo { return Foo{} }
+`,
+				},
+				[]string{"b.go:3: constructor MustFoo for Foo: move after a.go:3 (before Foo methods)"},
+			},
+			{
+				"nolint directive for another linter",
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+					"b.go": `package p
+
+//nolint:gosec // methodfilecheck is not named.
+func newFoo() *Foo { return nil }
+`,
+				},
+				[]string{"b.go:4: constructor newFoo for Foo: move after a.go:3 (before Foo methods)"},
 			},
 			{
 				"method block around its own type",

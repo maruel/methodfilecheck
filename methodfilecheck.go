@@ -4,15 +4,18 @@
 
 // Package methodfilecheck reports methods whose receiver type is declared in
 // another source file in the same package, and method blocks interleaved with
-// other declarations. Constructors — free functions whose first result is T or
-// *T — must live in T's file before T's first method when T has methods, so
-// that the type, its constructors, and its methods stay together. They and
-// T's other companions, functions whose first result is []T or [N]T and const
-// or var declarations of type T, may sit between type T and its methods.
-// Test-only methods and constructors stay in their _test.go file.
+// other declarations. Constructors — free functions named New*, new*, Must*
+// or must* whose first result is T or *T — must live in T's file before T's
+// first method when T has methods, so that the type, its constructors, and
+// its methods stay together. They and T's other companions, free functions
+// whose first result is T, *T, []T or [N]T and const or var declarations of
+// type T, may sit between type T and its methods. Test-only methods and
+// constructors stay in their _test.go file.
 //
 // Violations come with a [Fix] that moves the misplaced block of code, so the
-// whole check is auto-fixable with [Fix].
+// whole check is auto-fixable with [Fix], except that no fix moves a
+// declaration that a nolint directive naming methodfilecheck covers. [Check]
+// and [FixPackage] honor these directives the way golangci-lint does.
 package methodfilecheck
 
 import (
@@ -77,7 +80,12 @@ func ListPackages(patterns []string) ([]Package, error) {
 }
 
 // Check parses the package files and returns one Violation per misplaced
-// method run, sorted by file then line.
+// method run, sorted by file then line. It drops the violations that a nolint
+// directive naming methodfilecheck suppresses, the way golangci-lint does: the
+// directive covers the declaration it annotates or the line it ends. A
+// violation whose fix would move a covered declaration, such as a run of
+// methods holding one, keeps no [Fix], so [FixPackage] leaves it in place and
+// reports it.
 func Check(pkg Package) ([]Violation, error) {
 	fset := token.NewFileSet()
 	var violations []Violation
@@ -102,7 +110,15 @@ func Check(pkg Package) ([]Violation, error) {
 			}
 			files = append(files, newFile(fset, f))
 		}
-		violations = append(violations, checkGroup(files)...)
+		byPath := map[string]*file{}
+		for _, f := range files {
+			byPath[f.path] = f
+		}
+		for _, v := range checkGroup(files) {
+			if !byPath[v.File].covered(v.Line) {
+				violations = append(violations, v)
+			}
+		}
 	}
 	slices.SortFunc(violations, func(a, b Violation) int {
 		if c := strings.Compare(a.File, b.File); c != 0 {
@@ -116,7 +132,10 @@ func Check(pkg Package) ([]Violation, error) {
 // CheckSyntax reports violations for already parsed files belonging to one
 // package, skipping generated files. It is meant for integrations like
 // golangci-lint module plugins that parse the code themselves. The file names
-// in fset must be absolute. It does not sort the violations.
+// in fset must be absolute. It does not sort the violations, and it reports
+// the ones nolint directives cover: golangci-lint filters them and needs them
+// to detect unused directives. As with [Check], no fix moves a covered
+// declaration.
 func CheckSyntax(fset *token.FileSet, files []*ast.File) []Violation {
 	var parsed []*file
 	for _, f := range files {

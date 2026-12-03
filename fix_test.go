@@ -161,6 +161,39 @@ func (f *Foo) b() {}
 				},
 			},
 			{
+				"nolinted constructor stays",
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+					"b.go": `package p
+
+//nolint:methodfilecheck // Kept beside its only caller.
+func newFoo() *Foo { return nil }
+
+func (f *Foo) B() {}
+`,
+				},
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+
+func (f *Foo) B() {}
+`,
+					"b.go": `package p
+
+//nolint:methodfilecheck // Kept beside its only caller.
+func newFoo() *Foo { return nil }
+`,
+				},
+			},
+			{
 				"interleaved with doc comments",
 				map[string]string{"a.go": `package p
 
@@ -342,6 +375,53 @@ func (f *Foo) B() {}
 					t.Fatalf("not idempotent: %v, %v", vs, err)
 				}
 				wantFiles(t, pkg.Dir, c.want)
+			})
+		}
+	})
+	t.Run("nolinted declaration in run", func(t *testing.T) {
+		// A fix moves a whole run, free functions inside it included; a run holding
+		// a covered declaration keeps no fix, so nothing moves.
+		cases := []struct {
+			name string
+			b    string
+		}{
+			{"nolinted method", `package p
+
+func (f *Foo) B() {}
+
+//nolint:methodfilecheck // Kept here.
+func (f *Foo) C() {}
+`},
+			{"nolinted constructor", `package p
+
+func (f *Foo) B() {}
+
+//nolint:methodfilecheck // Kept here.
+func newFoo() *Foo { return nil }
+
+func (f *Foo) C() {}
+`},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				files := map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+					"b.go": c.b,
+				}
+				pkg := pkgFromFiles(t, files)
+				vs, err := FixPackage(pkg)
+				if err == nil || !strings.Contains(err.Error(), "no fix can be applied") {
+					t.Fatalf("expected a no-fix error, got %v", err)
+				}
+				if len(vs) != 1 || vs[0].Fix != nil || !strings.Contains(vs[0].Message, "method Foo.B: move after") {
+					t.Fatalf("got %s", joinViolations(vs))
+				}
+				wantFiles(t, pkg.Dir, files)
 			})
 		}
 	})

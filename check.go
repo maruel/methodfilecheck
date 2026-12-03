@@ -11,6 +11,7 @@ import (
 	"go/ast"
 	"go/token"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -68,18 +69,88 @@ type file struct {
 	fset    *token.FileSet
 	path    string // absolute, cleaned
 	f       *ast.File
-	guarded bool // carries a //go:build constraint
-	test    bool // a _test.go file
+	guarded bool        // carries a //go:build constraint
+	test    bool        // a _test.go file
+	nolint  []lineRange // lines where nolint directives suppress methodfilecheck
 }
 
 func newFile(fset *token.FileSet, f *ast.File) *file {
-	return &file{
+	src := &file{
 		fset:    fset,
 		path:    cleanPath(fset.Position(f.Pos()).Filename),
 		f:       f,
 		guarded: hasBuildConstraint(f),
 		test:    strings.HasSuffix(fset.Position(f.Pos()).Filename, "_test.go"),
 	}
+	src.nolint = src.nolintRanges()
+	return src
+}
+
+// covered reports whether a nolint directive suppresses methodfilecheck on
+// line.
+func (f *file) covered(line int) bool {
+	return slices.ContainsFunc(f.nolint, func(r lineRange) bool { return r.from <= line && line <= r.to })
+}
+
+// keepsCovered reports whether lines [start, end] hold a declaration that
+// a directive suppressing methodfilecheck covers, the way golangci-lint
+// would suppress a diagnostic reported on that declaration.
+func (f *file) keepsCovered(start, end int) bool {
+	for _, d := range f.f.Decls {
+		if line := f.fset.Position(d.Pos()).Line; start <= line && line <= end && f.covered(line) {
+			return true
+		}
+	}
+	return false
+}
+
+// nolintRanges returns the line ranges in which a nolint directive
+// suppresses methodfilecheck, computed like golangci-lint's nolint filter: a
+// directive covers the lines of its comment group, extended to the end of each
+// node that starts on the next line in the group's column, such as the
+// function a doc comment directive annotates.
+func (f *file) nolintRanges() []lineRange {
+	var directives []nolintDirective
+	for _, g := range f.f.Comments {
+		for _, c := range g.List {
+			if nolintCovers(c.Text) {
+				p := f.fset.Position(g.Pos())
+				directives = append(directives, nolintDirective{lineRange{p.Line, f.fset.Position(g.End()).Line}, p.Column})
+				break
+			}
+		}
+	}
+	if len(directives) == 0 {
+		return nil
+	}
+	ranges := make([]lineRange, 0, len(directives))
+	for _, d := range directives {
+		ranges = append(ranges, d.lines)
+	}
+	ast.Inspect(f.f, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		p := f.fset.Position(n.Pos())
+		for _, d := range directives {
+			if d.lines.to == p.Line-1 && d.col == p.Column {
+				ranges = append(ranges, lineRange{d.lines.from, max(d.lines.to, f.fset.Position(n.End()).Line)})
+			}
+		}
+		return true
+	})
+	return ranges
+}
+
+// lineRange is an inclusive range of 1-based lines.
+type lineRange struct {
+	from, to int
+}
+
+// nolintDirective is a nolint comment group covering methodfilecheck.
+type nolintDirective struct {
+	lines lineRange
+	col   int // column of the comment group
 }
 
 // run is a maximal sequence of methods with the same receiver in one file.
@@ -158,6 +229,18 @@ func checkGroup(files []*file) []Violation {
 	for _, r := range runs {
 		if t := types[r.receiver]; movable(r.file, t) {
 			vs = append(vs, *crossFileViolation(r, t, blocks[r.receiver+"\x00"+t.file.path]))
+		}
+	}
+	// A fix moves whole runs, free functions inside them included, while a
+	// directive only suppresses the violation reported on its own declaration.
+	// Keep the covered declarations in place.
+	byPath := map[string]*file{}
+	for _, src := range files {
+		byPath[src.path] = src
+	}
+	for i := range vs {
+		if fix := vs[i].Fix; fix != nil && byPath[fix.SrcFile].keepsCovered(fix.SrcStart, fix.SrcEnd) {
+			vs[i].Fix = nil
 		}
 	}
 	return vs
@@ -484,10 +567,27 @@ func valueSpecType(vs *ast.ValueSpec) string {
 	return name
 }
 
-// constructedType returns T when decl is a free function whose first result
-// is T or *T, and "" otherwise.
-func constructedType(decl ast.Decl) string {
-	return resultName(decl, receiverTypeName)
+// constructedType returns T when fn is a constructor of T, and "" otherwise.
+// A constructor is a free function whose name starts with New, new, Must or
+// must followed by more characters and whose first result is T or *T. This is
+// funcorder's rule, unexported names included. A free function of another
+// name that returns T is no constructor, so it may sit in any file; it may
+// still sit between T and its methods as a companion.
+//
+// TODO: factories with domain names, such as Clone, Open*, Load* or
+// Discover*, are not checked. The previous rule took every free function
+// whose first result is T or *T for a constructor, and flagged such
+// factories in consumer repositories along with codec decoders beside their
+// encoders, file loaders and helpers that return a value of the type.
+// Follow-up: an opt-in way to mark a domain-named factory as a constructor,
+// such as a directive comment on the function.
+func constructedType(fn *ast.FuncDecl) string {
+	for _, prefix := range []string{"New", "new", "Must", "must"} {
+		if len(fn.Name.Name) > len(prefix) && strings.HasPrefix(fn.Name.Name, prefix) {
+			return resultName(fn, receiverTypeName)
+		}
+	}
+	return ""
 }
 
 // resultName returns the type name that nameOf finds in the first result of
@@ -566,4 +666,24 @@ func rel(path string) string {
 		return path
 	}
 	return r
+}
+
+// nolintCovers reports whether the comment text is a nolint directive that
+// golangci-lint applies to methodfilecheck: a bare nolint, nolint:all, or a
+// list naming methodfilecheck or all, optionally followed by a // reason.
+func nolintCovers(text string) bool {
+	text = strings.TrimLeft(text, "/ ")
+	if text != "nolint" && !strings.HasPrefix(text, "nolint ") && !strings.HasPrefix(text, "nolint:") {
+		return false
+	}
+	if !strings.HasPrefix(text, "nolint:") || strings.HasPrefix(text, "nolint:all") {
+		return true
+	}
+	text, _, _ = strings.Cut(strings.TrimPrefix(text, "nolint:"), "//")
+	for item := range strings.SplitSeq(text, ",") {
+		if name := strings.ToLower(strings.TrimSpace(item)); name == "all" || name == "methodfilecheck" {
+			return true
+		}
+	}
+	return false
 }

@@ -82,8 +82,12 @@ func TestRun(t *testing.T) {
 		writeModule(t, map[string]string{
 			"a.go": "package p\n\ntype (\n\tFoo struct{}\n\tBar struct{}\n)\n\nfunc (f *Foo) A() {}\n\nfunc (b *Bar) A() {}\n",
 		})
-		if err := run(&bytes.Buffer{}, nil, true); err == nil || !strings.Contains(err.Error(), "cycle") {
+		var out bytes.Buffer
+		if err := run(&out, nil, true); err == nil || !strings.Contains(err.Error(), "cycle") {
 			t.Fatalf("got %v", err)
+		}
+		if !strings.Contains(out.String(), "a.go:") {
+			t.Fatalf("expected the remaining violations, got %q", out.String())
 		}
 	})
 	t.Run("bad pattern", func(t *testing.T) {

@@ -38,18 +38,18 @@ func run(out io.Writer, patterns []string, fix bool) error {
 	for _, pkg := range pkgs {
 		var vs []methodfilecheck.Violation
 		if fix {
-			if vs, err = methodfilecheck.FixPackage(pkg); err != nil {
-				return err
-			}
+			vs, err = methodfilecheck.FixPackage(pkg)
 		} else {
-			if vs, err = methodfilecheck.Check(pkg); err != nil {
-				return err
-			}
+			vs, err = methodfilecheck.Check(pkg)
 		}
+		// A fix that gets stuck still lists the violations left to resolve.
 		for i := range vs {
 			if _, err := fmt.Fprintln(out, vs[i].String()); err != nil {
 				return err
 			}
+		}
+		if err != nil {
+			return err
 		}
 		violations += len(vs)
 	}
