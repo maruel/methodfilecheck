@@ -8,7 +8,9 @@ package methodfilecheck
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -83,5 +85,43 @@ func TestListPackagesBrokenSyntax(t *testing.T) {
 	}
 	if _, err := Check(pkgs[0]); err == nil {
 		t.Fatal("expected a parse error")
+	}
+}
+
+func TestListPackagesStderrProgress(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell wrapper test requires POSIX sh")
+	}
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := "#!/bin/sh\necho 'go: downloading example.com/dep v1.0.0' >&2\nexec " + realGo + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "go"), []byte(wrapper), 0o700); err != nil { //nolint:gosec // Test wrapper script must be executable.
+		t.Fatal(err)
+	}
+	modDir := filepath.Join(dir, "mod")
+	if err := os.MkdirAll(modDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module p\n\ngo 1.27\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "a.go"), []byte("package p\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(modDir)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	pkgs, err := ListPackages([]string{"./..."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pkgs) != 1 || pkgs[0].ImportPath != "p" {
+		t.Fatalf("got %+v", pkgs)
 	}
 }

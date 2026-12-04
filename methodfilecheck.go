@@ -53,9 +53,15 @@ func ListPackages(patterns []string) ([]Package, error) {
 	}
 	args := append([]string{"list", "-json"}, patterns...)
 	cmd := exec.Command("go", args...) //nolint:noctx // Package listing has no caller context.
-	out, err := cmd.CombinedOutput()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("go %s: %w\n%s", strings.Join(args, " "), err, bytes.TrimSpace(out))
+		msg := bytes.TrimSpace(stderr.Bytes())
+		if len(msg) == 0 {
+			msg = bytes.TrimSpace(out)
+		}
+		return nil, fmt.Errorf("go %s: %w\n%s", strings.Join(args, " "), err, msg)
 	}
 	dec := json.NewDecoder(bytes.NewReader(out))
 	var pkgs []Package
