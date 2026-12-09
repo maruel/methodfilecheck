@@ -1,9 +1,9 @@
-# golangci-lint custom binary build config: the shared module plugins.
+# Build the golangci-lint binary with the shared project linters.
 version: "2"
 plugins:
+  - module: github.com/maruel/commentcheck
+    version: v0.1.2
+  - module: github.com/maruel/idiomcheck
+    version: v0.1.2
   - module: github.com/maruel/methodfilecheck
     path: .
-  - module: github.com/maruel/commentcheck
-    version: v0.1.0
-  - module: github.com/maruel/idiomcheck
-    version: v0.1.1

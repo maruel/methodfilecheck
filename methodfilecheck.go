@@ -92,7 +92,7 @@ func ListPackages(patterns []string) ([]Package, error) {
 // violation whose fix would move a covered declaration, such as a run of
 // methods holding one, keeps no [Fix], so [FixPackage] leaves it in place and
 // reports it.
-func Check(pkg Package) ([]Violation, error) {
+func Check(pkg *Package) ([]Violation, error) {
 	fset := token.NewFileSet()
 	var violations []Violation
 	for _, group := range []struct {

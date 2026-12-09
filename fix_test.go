@@ -18,7 +18,9 @@ import (
 )
 
 func TestFixPackage(t *testing.T) {
+	t.Parallel()
 	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
 		files := map[string]string{"a.go": `package p
 
 type Foo struct{}
@@ -32,6 +34,7 @@ func (f *Foo) A() {}
 		wantFiles(t, pkg.Dir, files)
 	})
 	t.Run("error", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name  string
 			files map[string]string
@@ -363,6 +366,7 @@ func (f *Foo) B() {}
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
 				pkg := pkgFromFiles(t, c.files)
 				vs, err := FixPackage(pkg)
 				if err != nil {
@@ -379,6 +383,7 @@ func (f *Foo) B() {}
 		}
 	})
 	t.Run("nolinted declaration in run", func(t *testing.T) {
+		t.Parallel()
 		// A fix moves a whole run, free functions inside it included; a run holding
 		// a covered declaration keeps no fix, so nothing moves.
 		cases := []struct {
@@ -404,6 +409,7 @@ func (f *Foo) C() {}
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
 				files := map[string]string{
 					"a.go": `package p
 
@@ -428,8 +434,11 @@ func (f *Foo) A() {}
 }
 
 func TestFix(t *testing.T) {
+	t.Parallel()
 	t.Run("Contents", func(t *testing.T) {
+		t.Parallel()
 		t.Run("valid", func(t *testing.T) {
+			t.Parallel()
 			// The destination gets the imports the moved method uses, aliases
 			// included, and only those; goimports cannot infer an alias.
 			pkg := pkgFromFiles(t, map[string]string{
@@ -491,6 +500,7 @@ func (f *Foo) B(os fooapi.Option) string {
 			}
 		})
 		t.Run("error", func(t *testing.T) {
+			t.Parallel()
 			f := &Fix{SrcFile: filepath.Join(t.TempDir(), "a.go"), SrcStart: 1, SrcEnd: 2, DstFile: "a.go", DstLine: 1}
 			if _, err := f.Contents(); err == nil {
 				t.Error("expected a read error")
@@ -542,6 +552,7 @@ func (f *Foo) B(o api.Option) {}
 		})
 	})
 	t.Run("LineEdit", func(t *testing.T) {
+		t.Parallel()
 		// For every same-file fix, splicing the LineEdit ranges into the file must
 		// produce the same result as Contents.
 		cases := []struct {
@@ -555,6 +566,7 @@ func (f *Foo) B(o api.Option) {}
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
 				pkg := pkgFromFiles(t, c.files)
 				vs, err := Check(pkg)
 				if err != nil || len(vs) == 0 {
@@ -591,6 +603,7 @@ func (f *Foo) B(o api.Option) {}
 }
 
 func TestFixPackagePreservesFileMode(t *testing.T) {
+	t.Parallel()
 	pkg := pkgFromFiles(t, map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc helper() {}\n\nfunc (f *Foo) A() {}\n"})
 	path := filepath.Join(pkg.Dir, "a.go")
 	if err := os.Chmod(path, 0o644); err != nil { //nolint:gosec // testing that modes are preserved.
@@ -609,6 +622,7 @@ func TestFixPackagePreservesFileMode(t *testing.T) {
 }
 
 func TestFixPackageBatchesAcrossFiles(t *testing.T) {
+	t.Parallel()
 	pkg := pkgFromFiles(t, map[string]string{
 		"a.go": "package p\n\ntype Foo struct{}\n\nfunc helper() {}\n\nfunc (f *Foo) A() {}\n",
 		"b.go": "package p\n\ntype Bar struct{}\n\nfunc helper2() {}\n\nfunc (b *Bar) B() {}\n",
@@ -626,6 +640,7 @@ func TestFixPackageBatchesAcrossFiles(t *testing.T) {
 }
 
 func TestFixPackageCycles(t *testing.T) {
+	t.Parallel()
 	// Two types in one grouped decl each with methods cannot both be adjacent
 	// to their type; the fixer must stop instead of looping forever.
 	pkg := pkgFromFiles(t, map[string]string{"a.go": `package p
@@ -877,6 +892,7 @@ var aliasedSingle string
 }
 
 func TestFixPackageImportClash(t *testing.T) {
+	t.Parallel()
 	// The second fix of the pass clashes on the import name api; the first
 	// fix of the pass must not be written either.
 	files := map[string]string{
@@ -913,6 +929,7 @@ func (f *Foo) B() { _ = api.ToUpper }
 }
 
 func TestFixPackageImports(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("goimports"); err != nil {
 		t.Skip("goimports is not installed")
 	}
@@ -944,6 +961,7 @@ func (f *Foo) A() string { return fmt.Sprint("A") }
 }
 
 func TestRunGoimports(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("goimports"); err != nil {
 		t.Skip("goimports is not installed")
 	}

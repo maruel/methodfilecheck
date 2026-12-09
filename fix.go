@@ -44,7 +44,7 @@ const maxFixPasses = 128
 // runs on the edited files when available, on every return path, and also
 // regroups the imports. A pass computes all its edits before writing any, so
 // an edit that fails leaves the files of its pass untouched.
-func FixPackage(pkg Package) (vs []Violation, err error) {
+func FixPackage(pkg *Package) (vs []Violation, err error) {
 	var touched []string
 	defer func() {
 		err = errors.Join(err, runGoimports(touched))
@@ -110,7 +110,7 @@ func FixPackage(pkg Package) (vs []Violation, err error) {
 // hashPackage summarizes the package source files so repeated states, e.g.
 // two methods of one grouped type decl fighting over the same insertion
 // point, can be detected.
-func hashPackage(pkg Package) (string, error) {
+func hashPackage(pkg *Package) (string, error) {
 	h := sha256.New()
 	for _, name := range append(slices.Clone(pkg.GoFiles), append(slices.Clone(pkg.CgoFiles), append(slices.Clone(pkg.TestGoFiles), pkg.XTestGoFiles...)...)...) {
 		src, err := os.ReadFile(filepath.Join(pkg.Dir, name))
@@ -393,10 +393,10 @@ func hasImport(f *ast.File, s importSpec) (bool, error) {
 
 // formatLines validates that the edited lines still parse and returns the file
 // contents gofmt clean.
-func formatLines(path string, lines []string) ([]byte, error) {
+func formatLines(name string, lines []string) ([]byte, error) {
 	formatted, err := format.Source([]byte(strings.Join(lines, "\n") + "\n"))
 	if err != nil {
-		return nil, fmt.Errorf("format %s after edit: %w", path, err)
+		return nil, fmt.Errorf("format %s after edit: %w", name, err)
 	}
 	return formatted, nil
 }
@@ -429,8 +429,8 @@ func insertBlock(lines []string, idx int, block []string) []string {
 	return slices.Insert(lines, idx, paddedBlock(lines, idx, block)...)
 }
 
-func readLines(path string) ([]string, error) {
-	src, err := os.ReadFile(path)
+func readLines(name string) ([]string, error) {
+	src, err := os.ReadFile(name)
 	if err != nil {
 		return nil, err
 	}

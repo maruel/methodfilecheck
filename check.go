@@ -82,7 +82,7 @@ func newFile(fset *token.FileSet, f *ast.File) *file {
 		guarded: hasBuildConstraint(f),
 		test:    strings.HasSuffix(fset.Position(f.Pos()).Filename, "_test.go"),
 	}
-	src.nolint = src.nolintRanges()
+	src.nolint = src.suppressedRanges()
 	return src
 }
 
@@ -104,18 +104,18 @@ func (f *file) keepsCovered(start, end int) bool {
 	return false
 }
 
-// nolintRanges returns the line ranges in which a nolint directive
+// suppressedRanges returns the line ranges in which a nolint directive
 // suppresses methodfilecheck, computed like golangci-lint's nolint filter: a
 // directive covers the lines of its comment group, extended to the end of each
 // node that starts on the next line in the group's column, such as the
 // function a doc comment directive annotates.
-func (f *file) nolintRanges() []lineRange {
-	var directives []nolintDirective
+func (f *file) suppressedRanges() []lineRange {
+	var directives []suppression
 	for _, g := range f.f.Comments {
 		for _, c := range g.List {
-			if nolintCovers(c.Text) {
+			if suppresses(c.Text) {
 				p := f.fset.Position(g.Pos())
-				directives = append(directives, nolintDirective{lineRange{p.Line, f.fset.Position(g.End()).Line}, p.Column})
+				directives = append(directives, suppression{lineRange{p.Line, f.fset.Position(g.End()).Line}, p.Column})
 				break
 			}
 		}
@@ -147,8 +147,8 @@ type lineRange struct {
 	from, to int
 }
 
-// nolintDirective is a nolint comment group covering methodfilecheck.
-type nolintDirective struct {
+// suppression is a nolint comment group covering methodfilecheck.
+type suppression struct {
 	lines lineRange
 	col   int // column of the comment group
 }
@@ -668,10 +668,10 @@ func rel(path string) string {
 	return r
 }
 
-// nolintCovers reports whether the comment text is a nolint directive that
+// suppresses reports whether the comment text is a nolint directive that
 // golangci-lint applies to methodfilecheck: a bare nolint, nolint:all, or a
 // list naming methodfilecheck or all, optionally followed by a // reason.
-func nolintCovers(text string) bool {
+func suppresses(text string) bool {
 	text = strings.TrimLeft(text, "/ ")
 	if text != "nolint" && !strings.HasPrefix(text, "nolint ") && !strings.HasPrefix(text, "nolint:") {
 		return false

@@ -23,6 +23,7 @@ import (
 )
 
 func TestRegistered(t *testing.T) {
+	t.Parallel()
 	newPlugin, err := register.GetPlugin("methodfilecheck")
 	if err != nil {
 		t.Fatal(err)
@@ -75,8 +76,8 @@ func write(t *testing.T, path, src string) {
 }
 
 func TestSuggestedEdits(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	t.Chdir(dir)
 	src := "package p\n\ntype Foo struct{}\n\nfunc helper() {}\n\nfunc (f *Foo) A() {}\n"
 	path := filepath.Join(dir, "a.go")
 	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
@@ -121,8 +122,8 @@ func TestSuggestedEdits(t *testing.T) {
 }
 
 func TestSuggestedEditsCrossFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	t.Chdir(dir)
 	fset := token.NewFileSet()
 	write(t, filepath.Join(dir, "a.go"), "package p\n\ntype Foo struct{}\n\nfunc NewFoo() *Foo { return nil }\n")
 	a, err := parser.ParseFile(fset, filepath.Join(dir, "a.go"), "package p\n\ntype Foo struct{}\n\nfunc NewFoo() *Foo { return nil }\n", parser.ParseComments)
@@ -147,8 +148,8 @@ func TestSuggestedEditsCrossFile(t *testing.T) {
 }
 
 func TestRunReports(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	t.Chdir(dir)
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, filepath.Join(dir, "a.go"), `package p
 
@@ -195,10 +196,10 @@ func (f *Foo) B() {}
 		t.Fatalf("got %q", got)
 	}
 	t.Run("nolinted declaration in run", func(t *testing.T) {
+		t.Parallel()
 		// golangci-lint filters a diagnostic by its own line only, so the fix of
 		// the reopening Foo run must not carry the covered C along.
 		dir := t.TempDir()
-		t.Chdir(dir)
 		src := `package p
 
 type Foo struct{}

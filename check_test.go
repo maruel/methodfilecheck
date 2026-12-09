@@ -18,7 +18,9 @@ import (
 )
 
 func TestCheck(t *testing.T) {
+	t.Parallel()
 	t.Run("valid", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name  string
 			files map[string]string
@@ -334,6 +336,7 @@ func (b *Bar) A() {}
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
 				if got := runCheck(t, c.files); len(got) != 0 {
 					t.Fatalf("got violations:\n%s", strings.Join(got, "\n"))
 				}
@@ -341,6 +344,7 @@ func (b *Bar) A() {}
 		}
 	})
 	t.Run("error", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name  string
 			files map[string]string
@@ -619,6 +623,7 @@ func (f *Foo) C() {}
 		}
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
 				if got := runCheck(t, c.files); !slices.Equal(got, c.want) {
 					t.Fatalf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(c.want, "\n"))
 				}
@@ -638,6 +643,7 @@ func (f *Foo) C() {}
 }
 
 func TestCheckSyntax(t *testing.T) {
+	t.Parallel()
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, filepath.Join(t.TempDir(), "a.go"), `package p
 
@@ -717,26 +723,25 @@ func (f *Foo) d() {}
 	}
 }
 
-// runCheck writes files to a temporary package, changes into it so reports use
-// relative paths, and returns the report lines.
+// runCheck writes files to a temporary package and returns the report lines,
+// with paths relative to the package directory.
 func runCheck(t *testing.T, files map[string]string) []string {
-	vs, err := Check(pkgFromFiles(t, files))
+	pkg := pkgFromFiles(t, files)
+	vs, err := Check(pkg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := make([]string, len(vs))
 	for i, v := range vs {
-		out[i] = v.String()
+		out[i] = strings.ReplaceAll(v.String(), pkg.Dir+string(filepath.Separator), "")
 	}
 	return out
 }
 
-// pkgFromFiles builds a Package description from in-memory sources and
-// changes into its directory so reports use relative paths.
-func pkgFromFiles(t *testing.T, files map[string]string) Package {
+// pkgFromFiles builds a Package description from in-memory sources.
+func pkgFromFiles(t *testing.T, files map[string]string) *Package {
 	dir := t.TempDir()
-	t.Chdir(dir)
-	pkg := Package{ImportPath: "p", Dir: dir}
+	pkg := &Package{ImportPath: "p", Dir: dir}
 	for name, src := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
 			t.Fatal(err)
@@ -757,7 +762,8 @@ func pkgFromFiles(t *testing.T, files map[string]string) Package {
 }
 
 func TestCheckMissingFile(t *testing.T) {
-	pkg := Package{ImportPath: "p", Dir: t.TempDir(), GoFiles: []string{"gone.go"}}
+	t.Parallel()
+	pkg := &Package{ImportPath: "p", Dir: t.TempDir(), GoFiles: []string{"gone.go"}}
 	if _, err := Check(pkg); err == nil {
 		t.Fatal("expected a parse error")
 	}
@@ -780,6 +786,7 @@ func TestViolation(t *testing.T) {
 }
 
 func TestReceiverTypeName(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		src  string
 		want string
@@ -809,6 +816,7 @@ func TestReceiverTypeName(t *testing.T) {
 }
 
 func TestHasBuildConstraint(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		src  string
 		want bool
@@ -831,6 +839,7 @@ func TestHasBuildConstraint(t *testing.T) {
 }
 
 func TestCleanPath(t *testing.T) {
+	t.Parallel()
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
