@@ -2,7 +2,7 @@
 version: "2"
 plugins:
   - module: github.com/maruel/commentcheck
-    version: v0.1.2
+    version: v0.1.4
   - module: github.com/maruel/idiomcheck
     version: v0.1.2
   - module: github.com/maruel/methodfilecheck
