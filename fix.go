@@ -113,7 +113,7 @@ func FixPackage(pkg *Package) (vs []Violation, err error) {
 func hashPackage(pkg *Package) (string, error) {
 	h := sha256.New()
 	for _, name := range append(slices.Clone(pkg.GoFiles), append(slices.Clone(pkg.CgoFiles), append(slices.Clone(pkg.TestGoFiles), pkg.XTestGoFiles...)...)...) {
-		src, err := os.ReadFile(filepath.Join(pkg.Dir, name))
+		src, err := os.ReadFile(filepath.Join(pkg.Dir, name)) //nolint:gosec // The user names the packages to read.
 		if err != nil {
 			return "", err
 		}
@@ -430,7 +430,7 @@ func insertBlock(lines []string, idx int, block []string) []string {
 }
 
 func readLines(name string) ([]string, error) {
-	src, err := os.ReadFile(name)
+	src, err := os.ReadFile(name) //nolint:gosec // The user names the packages to read.
 	if err != nil {
 		return nil, err
 	}

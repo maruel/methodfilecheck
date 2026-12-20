@@ -994,7 +994,7 @@ func wantFiles(t *testing.T, dir string, want map[string]string) {
 }
 
 func read(t *testing.T, path string) string {
-	out, err := os.ReadFile(path)
+	out, err := os.ReadFile(path) //nolint:gosec // Test-owned path.
 	if err != nil {
 		t.Fatal(err)
 	}

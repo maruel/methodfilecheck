@@ -723,44 +723,6 @@ func (f *Foo) d() {}
 	}
 }
 
-// runCheck writes files to a temporary package and returns the report lines,
-// with paths relative to the package directory.
-func runCheck(t *testing.T, files map[string]string) []string {
-	pkg := pkgFromFiles(t, files)
-	vs, err := Check(pkg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := make([]string, len(vs))
-	for i, v := range vs {
-		out[i] = strings.ReplaceAll(v.String(), pkg.Dir+string(filepath.Separator), "")
-	}
-	return out
-}
-
-// pkgFromFiles builds a Package description from in-memory sources.
-func pkgFromFiles(t *testing.T, files map[string]string) *Package {
-	dir := t.TempDir()
-	pkg := &Package{ImportPath: "p", Dir: dir}
-	for name, src := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		switch {
-		case strings.HasSuffix(name, "_test.go") && strings.Contains(src, "package p_test"):
-			pkg.XTestGoFiles = append(pkg.XTestGoFiles, name)
-		case strings.HasSuffix(name, "_test.go"):
-			pkg.TestGoFiles = append(pkg.TestGoFiles, name)
-		default:
-			pkg.GoFiles = append(pkg.GoFiles, name)
-		}
-	}
-	slices.Sort(pkg.GoFiles)
-	slices.Sort(pkg.TestGoFiles)
-	slices.Sort(pkg.XTestGoFiles)
-	return pkg
-}
-
 func TestCheckMissingFile(t *testing.T) {
 	t.Parallel()
 	pkg := &Package{ImportPath: "p", Dir: t.TempDir(), GoFiles: []string{"gone.go"}}
@@ -850,4 +812,42 @@ func TestCleanPath(t *testing.T) {
 	if got, want := cleanPath(filepath.Join(wd, "b", "..", "c.go")), filepath.Join(wd, "c.go"); got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
+}
+
+// runCheck writes files to a temporary package and returns the report lines,
+// with paths relative to the package directory.
+func runCheck(t *testing.T, files map[string]string) []string {
+	pkg := pkgFromFiles(t, files)
+	vs, err := Check(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]string, len(vs))
+	for i, v := range vs {
+		out[i] = strings.ReplaceAll(v.String(), pkg.Dir+string(filepath.Separator), "")
+	}
+	return out
+}
+
+// pkgFromFiles builds a Package description from in-memory sources.
+func pkgFromFiles(t *testing.T, files map[string]string) *Package {
+	dir := t.TempDir()
+	pkg := &Package{ImportPath: "p", Dir: dir}
+	for name, src := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case strings.HasSuffix(name, "_test.go") && strings.Contains(src, "package p_test"):
+			pkg.XTestGoFiles = append(pkg.XTestGoFiles, name)
+		case strings.HasSuffix(name, "_test.go"):
+			pkg.TestGoFiles = append(pkg.TestGoFiles, name)
+		default:
+			pkg.GoFiles = append(pkg.GoFiles, name)
+		}
+	}
+	slices.Sort(pkg.GoFiles)
+	slices.Sort(pkg.TestGoFiles)
+	slices.Sort(pkg.XTestGoFiles)
+	return pkg
 }

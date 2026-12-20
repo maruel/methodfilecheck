@@ -27,35 +27,6 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// writeModule writes a one-package module and returns its directory.
-func writeModule(t *testing.T, files map[string]string) string {
-	dir := t.TempDir()
-	all := map[string]string{"go.mod": "module p\n\ngo 1.27\n"}
-	maps.Copy(all, files)
-	for name, src := range all {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return dir
-}
-
-// runCommand runs methodfilecheck in dir, as go list resolves patterns
-// against the working directory, and returns its stderr and exit error.
-func runCommand(t *testing.T, dir string, args ...string) (string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.CommandContext(t.Context(), exe, args...)
-	cmd.Args[0] = "methodfilecheck"
-	cmd.Dir = dir
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	err = cmd.Run()
-	return stderr.String(), err
-}
-
 func TestRun(t *testing.T) {
 	t.Parallel()
 	valid := map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc (f *Foo) A() {}\n"}
@@ -87,7 +58,7 @@ func TestRun(t *testing.T) {
 		if out, err := runCommand(t, dir, "-fix"); err != nil || out != "" {
 			t.Fatalf("got %v, %q", err, out)
 		}
-		src, err := os.ReadFile(filepath.Join(dir, "a.go"))
+		src, err := os.ReadFile(filepath.Join(dir, "a.go")) //nolint:gosec // Test-owned path.
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -115,4 +86,33 @@ func TestRun(t *testing.T) {
 			t.Fatalf("expected an error, got %q", out)
 		}
 	})
+}
+
+// writeModule writes a one-package module and returns its directory.
+func writeModule(t *testing.T, files map[string]string) string {
+	dir := t.TempDir()
+	all := map[string]string{"go.mod": "module p\n\ngo 1.27\n"}
+	maps.Copy(all, files)
+	for name, src := range all {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// runCommand runs methodfilecheck in dir, as go list resolves patterns
+// against the working directory, and returns its stderr and exit error.
+func runCommand(t *testing.T, dir string, args ...string) (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), exe, args...)
+	cmd.Args[0] = "methodfilecheck"
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	return stderr.String(), err
 }
