@@ -2,6 +2,8 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
+// Checker entry point: package listing, syntax and type checks, violation reporting
+
 // Package methodfilecheck reports methods whose receiver type is declared in
 // another source file in the same package, and method blocks interleaved with
 // other declarations. Constructors — free functions named New*, new*, Must*

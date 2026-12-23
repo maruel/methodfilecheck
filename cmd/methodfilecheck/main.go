@@ -2,6 +2,8 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
+// methodfilecheck CLI: package patterns, -fix reordering, violation report on stderr
+
 // Command methodfilecheck reports methods whose receiver type is declared in
 // another source file in the same package, and method blocks interleaved with
 // other declarations. The package documentation states the complete rules.
