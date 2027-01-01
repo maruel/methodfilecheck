@@ -71,7 +71,7 @@ func pluginRun(pass *analysis.Pass) (any, error) {
 		// golangci-lint applies suggested fixes to the file the diagnostic was
 		// reported in, so only same-file moves can be fixed through
 		// `golangci-lint run --fix`; cross-file moves need `methodfilecheck -fix`.
-		if v.Fix != nil && v.Fix.SrcFile == v.Fix.DstFile {
+		if v.Fix != nil {
 			if edits, ok := suggestedEdits(pass.Fset, v); ok {
 				diag.SuggestedFixes = []analysis.SuggestedFix{
 					{Message: "Reorder declarations to satisfy methodfilecheck", TextEdits: edits},

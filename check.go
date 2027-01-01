@@ -25,16 +25,16 @@ type Violation struct {
 	Fix     *Fix
 }
 
-// crossFileViolation reports a run whose receiver type is declared in another
-// file of the same package.
+// crossFileViolation reports adjacent methods r whose receiver type is
+// declared in another file of the same package.
 func crossFileViolation(r *run, t *typeDecl, b *block) *Violation {
 	fix := &Fix{SrcFile: r.file.path, SrcStart: r.start, SrcEnd: r.end}
 	var reason string
 	switch {
-	case b == nil || b.lastEnd == 0:
+	case b == nil:
 		fix.DstFile, fix.DstLine = t.file.path, t.endLine
 		reason = "after " + r.receiver + " declaration and any constructors"
-	case !r.anyExp:
+	case r.lastExp == 0:
 		fix.DstFile, fix.DstLine = t.file.path, b.lastEnd
 		reason = "after last " + r.receiver + " method"
 	case b.lastExp != 0:
@@ -153,9 +153,11 @@ type suppression struct {
 	col   int // column of the comment group
 }
 
-// run is a maximal sequence of methods with the same receiver in one file.
-// Free functions and constructors do not split a run; another receiver's
-// methods and the receiver's own type declaration do.
+// run is a sequence of methods with the same receiver in one file.
+//
+// collectRuns returns maximal runs: other declarations between the methods do
+// not split them, except another receiver's methods and the receiver's own type
+// declaration. adjacent splits a run at every declaration between its methods.
 type run struct {
 	receiver string
 	file     *file
@@ -163,8 +165,44 @@ type run struct {
 	start    int           // first line, doc comment of the first method included
 	first    int           // line of the first func declaration
 	end      int           // end line of the last method
-	anyExp   bool          // has at least one exported method
 	lastExp  int           // end line of the last exported method, 0 if none
+}
+
+func newRun(src *file, receiver string, fn *ast.FuncDecl) *run {
+	r := &run{receiver: receiver, file: src, fn: fn, start: docStart(src.fset, fn), first: src.fset.Position(fn.Pos()).Line}
+	r.extend(fn)
+	return r
+}
+
+// extend makes fn the last method of the run.
+func (r *run) extend(fn *ast.FuncDecl) {
+	r.end = r.file.fset.Position(fn.End()).Line
+	if fn.Name.IsExported() {
+		r.lastExp = r.end
+	}
+}
+
+// adjacent splits the run at the declarations between its methods, so that
+// moving its parts to another file leaves those declarations behind.
+func (r *run) adjacent() []*run {
+	var parts []*run
+	var current *run
+	for _, decl := range r.file.f.Decls {
+		if line := r.file.fset.Position(decl.Pos()).Line; line < r.first || line > r.end {
+			continue
+		}
+		fn, ok := decl.(*ast.FuncDecl)
+		switch {
+		case !ok || fn.Recv == nil:
+			current = nil
+		case current == nil:
+			current = newRun(r.file, r.receiver, fn)
+			parts = append(parts, current)
+		default:
+			current.extend(fn)
+		}
+	}
+	return parts
 }
 
 // typeDecl is a declared type with the companions that directly follow it.
@@ -212,9 +250,7 @@ func checkGroup(files []*file) []Violation {
 		if b == nil {
 			b = &block{firstDoc: r.start}
 		}
-		if r.end > b.lastEnd {
-			b.lastEnd = r.end
-		}
+		b.lastEnd = r.end // The runs of a file are in source order.
 		if r.lastExp > b.lastExp {
 			b.lastExp = r.lastExp
 		}
@@ -222,18 +258,26 @@ func checkGroup(files []*file) []Violation {
 	}
 	var vs []Violation
 	for _, src := range files {
-		vs = append(vs, checkAdjacency(src, types, runsByFile[src])...)
-		vs = append(vs, checkConstructors(src, types, runsByFile[src], methods)...)
+		firstRun := map[string]*run{}
+		for _, r := range runsByFile[src] {
+			if firstRun[r.receiver] == nil {
+				firstRun[r.receiver] = r
+			}
+		}
+		vs = append(vs, checkAdjacency(src, types, firstRun)...)
+		vs = append(vs, checkConstructors(src, types, firstRun, methods)...)
 		vs = append(vs, checkInterleaved(src, types, runsByFile[src])...)
 	}
 	for _, r := range runs {
 		if t := types[r.receiver]; movable(r.file, t) {
-			vs = append(vs, *crossFileViolation(r, t, blocks[r.receiver+"\x00"+t.file.path]))
+			for _, part := range r.adjacent() {
+				vs = append(vs, *crossFileViolation(part, t, blocks[r.receiver+"\x00"+t.file.path]))
+			}
 		}
 	}
-	// A fix moves whole runs, free functions inside them included, while a
-	// directive only suppresses the violation reported on its own declaration.
-	// Keep the covered declarations in place.
+	// A fix moves several declarations, within a file also those between the
+	// methods, while a directive only suppresses the violation reported on its
+	// own declaration. Keep the covered declarations in place.
 	byPath := map[string]*file{}
 	for _, src := range files {
 		byPath[src.path] = src
@@ -256,9 +300,8 @@ func movable(src *file, t *typeDecl) bool {
 // checkAdjacency reports each receiver whose first method in src does not
 // directly follow the type declaration and its companions, and fixes it by
 // moving the receiver's first run right below the type's companions.
-func checkAdjacency(src *file, types map[string]*typeDecl, runs []*run) []Violation {
+func checkAdjacency(src *file, types map[string]*typeDecl, firstRun map[string]*run) []Violation {
 	typeIndexes := map[string]int{}
-	typeLines := map[string]int{}
 	for i, decl := range src.f.Decls {
 		gen, ok := decl.(*ast.GenDecl)
 		if !ok || gen.Tok != token.TYPE {
@@ -267,13 +310,6 @@ func checkAdjacency(src *file, types map[string]*typeDecl, runs []*run) []Violat
 		for _, spec := range gen.Specs {
 			t := spec.(*ast.TypeSpec) //nolint:forcetypeassert // A type declaration contains only type specs.
 			typeIndexes[t.Name.Name] = i
-			typeLines[t.Name.Name] = src.fset.Position(t.Pos()).Line
-		}
-	}
-	firstRun := map[string]*run{}
-	for _, r := range runs {
-		if firstRun[r.receiver] == nil {
-			firstRun[r.receiver] = r
 		}
 	}
 	var vs []Violation
@@ -295,25 +331,21 @@ func checkAdjacency(src *file, types map[string]*typeDecl, runs []*run) []Violat
 		if !ok || i > typeIndex && onlyCompanions(src.f.Decls[typeIndex+1:i], receiver) {
 			continue
 		}
-		v := Violation{
+		t, r := types[receiver], firstRun[receiver]
+		vs = append(vs, Violation{
 			File: src.path,
 			Line: src.fset.Position(fn.Pos()).Line,
 			Pos:  fn.Pos(),
 			Message: fmt.Sprintf("method %s.%s: type declared at line %d is separated from its first method; keep the type, its constructors, and its complete method block together",
-				receiver, fn.Name.Name, typeLines[receiver]),
-		}
-		if t := types[receiver]; t != nil {
-			if r := firstRun[receiver]; r != nil {
-				v.Fix = &Fix{
-					SrcFile:  r.file.path,
-					SrcStart: r.start,
-					SrcEnd:   r.end,
-					DstFile:  t.file.path,
-					DstLine:  t.endLine,
-				}
-			}
-		}
-		vs = append(vs, v)
+				receiver, fn.Name.Name, t.line),
+			Fix: &Fix{
+				SrcFile:  r.file.path,
+				SrcStart: r.start,
+				SrcEnd:   r.end,
+				DstFile:  t.file.path,
+				DstLine:  t.endLine,
+			},
+		})
 	}
 	return vs
 }
@@ -334,13 +366,7 @@ func checkAdjacency(src *file, types map[string]*typeDecl, runs []*run) []Violat
 // cross-file constructor rule. Report such a constructor and move it below
 // the type's leading companions, then sweep the consumer repositories for the
 // new findings.
-func checkConstructors(src *file, types map[string]*typeDecl, runs []*run, methods map[string]struct{}) []Violation {
-	firstRun := map[string]*run{}
-	for _, r := range runs {
-		if firstRun[r.receiver] == nil {
-			firstRun[r.receiver] = r
-		}
-	}
+func checkConstructors(src *file, types map[string]*typeDecl, firstRun map[string]*run, methods map[string]struct{}) []Violation {
 	var vs []Violation
 	for _, d := range src.f.Decls {
 		fn, ok := d.(*ast.FuncDecl)
@@ -386,7 +412,7 @@ func checkConstructors(src *file, types map[string]*typeDecl, runs []*run, metho
 // docStart returns the first line of the function declaration, doc comment
 // included.
 func docStart(fset *token.FileSet, fn *ast.FuncDecl) int {
-	if fn.Doc != nil && len(fn.Doc.List) != 0 {
+	if fn.Doc != nil {
 		return fset.Position(fn.Doc.Pos()).Line
 	}
 	return fset.Position(fn.Pos()).Line
@@ -411,7 +437,7 @@ func checkInterleaved(src *file, types map[string]*typeDecl, runs []*run) []Viol
 		}
 		fix := &Fix{SrcFile: r.file.path, SrcStart: r.start, SrcEnd: r.end, DstFile: p.file.path}
 		switch {
-		case !r.anyExp:
+		case r.lastExp == 0:
 			fix.DstLine = p.end
 		case p.lastExp != 0:
 			fix.DstLine = p.lastExp
@@ -477,19 +503,11 @@ func collectRuns(src *file, types map[string]*typeDecl) []*run {
 			continue
 		}
 		if current == nil || current.receiver != receiver {
-			current = &run{receiver: receiver, file: src, fn: fn}
-			current.first = src.fset.Position(fn.Pos()).Line
-			current.start = current.first
-			if fn.Doc != nil && len(fn.Doc.List) != 0 {
-				current.start = src.fset.Position(fn.Doc.Pos()).Line
-			}
+			current = newRun(src, receiver, fn)
 			runs = append(runs, current)
+			continue
 		}
-		current.end = src.fset.Position(fn.End()).Line
-		if fn.Name.IsExported() {
-			current.anyExp = true
-			current.lastExp = current.end
-		}
+		current.extend(fn)
 	}
 	return runs
 }
@@ -635,6 +653,8 @@ func receiverTypeName(expr ast.Expr) string {
 	switch expr := expr.(type) {
 	case *ast.Ident:
 		return expr.Name
+	case *ast.ParenExpr:
+		return receiverTypeName(expr.X)
 	case *ast.StarExpr:
 		return receiverTypeName(expr.X)
 	case *ast.IndexExpr:

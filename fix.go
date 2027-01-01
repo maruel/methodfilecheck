@@ -29,17 +29,18 @@ import (
 )
 
 // maxFixPasses bounds the fix loop. Each pass applies every fix whose files do
-// not collide with another applied fix, so the number of passes stays well
-// below this bound.
-const maxFixPasses = 128
+// not collide with another applied fix, so a file needs about one pass per
+// group of adjacent methods that leaves or enters it, far below this bound.
+const maxFixPasses = 1024
 
 // FixPackage reorders the package files on disk until [Check] reports no violation.
 // It returns the violations that remain when it cannot make progress. Each
 // moved block keeps its doc comment and the edited files are rewritten gofmt
 // clean. The destination gets the import specs that the moved code uses:
-// aliased imports, unaliased imports whose package name is the one goimports
-// assumes from the import path, and the embed import for a //go:embed
-// directive. The source drops those specs once unused. Imports outside these
+// aliased imports, and unaliased imports whose package name is the one
+// goimports assumes from the import path. The source drops those specs once
+// unused, except that an embed import which a //go:embed directive still
+// requires becomes blank. Imports outside these
 // cases, dot imports and cgo preambles included, are left to goimports, which
 // runs on the edited files when available, on every return path, and also
 // regroups the imports. A pass computes all its edits before writing any, so
@@ -89,11 +90,8 @@ func FixPackage(pkg *Package) (vs []Violation, err error) {
 			return vs, errors.New("no fix can be applied; resolve the remaining violations by hand")
 		}
 		for p, content := range edits {
-			mode := os.FileMode(0o644)
-			if info, err := os.Stat(p); err == nil {
-				mode = info.Mode().Perm()
-			}
-			if err := os.WriteFile(p, content, mode); err != nil {
+			// The file exists, so it keeps its mode.
+			if err := os.WriteFile(p, content, 0o600); err != nil {
 				return vs, err
 			}
 			if !slices.Contains(touched, p) {
@@ -201,9 +199,6 @@ func (fix *Fix) Contents() (map[string][]byte, error) {
 		return nil, err
 	}
 	specs := importsNamed(f, usedNames(fset, f, fix.SrcStart, fix.SrcEnd))
-	if hasEmbed(fset, f, fix.SrcStart, fix.SrcEnd) {
-		specs = append(specs, importSpec{Name: "_", Path: "embed"})
-	}
 	if dst, err = addImports(fix.DstFile, dst, specs); err != nil {
 		return nil, err
 	}
@@ -334,9 +329,9 @@ func pruneImports(name string, src []byte, specs []importSpec) ([]byte, error) {
 	}
 	end := fset.File(f.Pos()).LineCount()
 	used := usedNames(fset, f, 1, end)
-	embeds := hasEmbed(fset, f, 1, end)
+	embeds := hasEmbed(f)
 	for _, s := range specs {
-		if _, ok := used[s.localName()]; ok || s.Path == "embed" && embeds && s.Name == "_" {
+		if _, ok := used[s.localName()]; ok {
 			continue
 		}
 		astutil.DeleteNamedImport(fset, f, s.Name, s.Path)
@@ -348,12 +343,12 @@ func pruneImports(name string, src []byte, specs []importSpec) ([]byte, error) {
 	return formatFile(fset, f)
 }
 
-// hasEmbed reports whether a //go:embed directive of f sits within lines
-// [start, end]; such a directive requires the embed import.
-func hasEmbed(fset *token.FileSet, f *ast.File, start, end int) bool {
+// hasEmbed reports whether f holds a //go:embed directive, which requires the
+// embed import.
+func hasEmbed(f *ast.File) bool {
 	for _, g := range f.Comments {
 		for _, c := range g.List {
-			if line := fset.Position(c.Pos()).Line; start <= line && line <= end && strings.HasPrefix(c.Text, "//go:embed ") {
+			if strings.HasPrefix(c.Text, "//go:embed ") {
 				return true
 			}
 		}
@@ -374,13 +369,6 @@ func formatFile(fset *token.FileSet, f *ast.File) ([]byte, error) {
 func hasImport(f *ast.File, s importSpec) (bool, error) {
 	for _, imp := range f.Imports {
 		have := newImportSpec(imp)
-		if s.Name == "_" {
-			// A blank import only needs its package imported in any form.
-			if have.Path == s.Path {
-				return true, nil
-			}
-			continue
-		}
 		if have.localName() == s.localName() {
 			if have.Path != s.Path {
 				return false, fmt.Errorf("moved code uses %s from %q, the file imports it from %q", s.localName(), s.Path, have.Path)

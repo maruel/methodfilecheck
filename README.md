@@ -8,10 +8,14 @@ may sit between `T` and its methods.
 
 Every violation comes with a mechanical fix, so the code can be reordered
 automatically: moved blocks keep their doc comments and the import specs they
-use, aliases and the embed import included, the source file drops the imports
-it no longer uses, edited files are rewritten gofmt clean, and goimports runs
-on them when installed to regroup the imports and resolve the package names
-the fixer cannot infer.
+use, aliases included, the source file drops the imports it no longer uses,
+edited files are rewritten gofmt clean, and goimports runs on them when
+installed to regroup the imports and resolve the package names the fixer cannot
+infer.
+
+A move to another file takes only methods and constructors. Other declarations
+between the methods, such as helpers, tests, types and variables, stay in their
+file. A move within a file keeps the declarations between the methods with them.
 
 ## Command line
 
@@ -39,8 +43,8 @@ The command honors nolint directives that cover methodfilecheck
 (`//nolint:methodfilecheck // reason`, a bare `//nolint`, `//nolint:all`) the
 way golangci-lint does: it does not report the declaration a directive
 annotates. Neither `-fix` nor `./custom-gcl run --fix` moves a covered
-declaration. A violation whose fix would carry one along, such as a run of
-methods holding it, is still reported but has no fix; `-fix` leaves it, lists
+declaration. A violation whose fix would carry one along, such as adjacent
+methods that include it, is still reported but has no fix; `-fix` leaves it, lists
 it and exits with an error, so resolve it by hand.
 
 ## What it checks

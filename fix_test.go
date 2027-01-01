@@ -164,7 +164,84 @@ func (f *Foo) b() {}
 				},
 			},
 			{
-				"nolinted constructor stays",
+				"cross file leaves the declarations between methods",
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+`,
+					"b.go": `package p
+
+func before() {}
+
+// A does things.
+func (f *Foo) A() {}
+
+func (f *Foo) B() {}
+
+// helper stays.
+func helper() {}
+
+// c does less.
+func (f *Foo) c() {}
+
+// Bar stays.
+type Bar struct{}
+
+var x = 1
+
+func (f *Foo) D() {}
+
+func after() {}
+`,
+				},
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+
+// A does things.
+func (f *Foo) A() {}
+
+func (f *Foo) B() {}
+
+func (f *Foo) D() {}
+
+// c does less.
+func (f *Foo) c() {}
+`,
+					"b.go": `package p
+
+func before() {}
+
+// helper stays.
+func helper() {}
+
+// Bar stays.
+type Bar struct{}
+
+var x = 1
+
+func after() {}
+`,
+				},
+			},
+			{
+				"cross file with parenthesized receiver",
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+`,
+					"b.go": `package p
+
+type Bar struct{}
+
+func (b (*Bar)) A() {}
+
+func (f (*Foo)) A() {}
+`,
+				},
 				map[string]string{
 					"a.go": `package p
 
@@ -174,10 +251,29 @@ func (f *Foo) A() {}
 `,
 					"b.go": `package p
 
-//nolint:methodfilecheck // Kept beside its only caller.
-func newFoo() *Foo { return nil }
+type Bar struct{}
+
+func (b *Bar) A() {}
+`,
+				},
+			},
+			{
+				"nolinted constructor between methods stays",
+				map[string]string{
+					"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+`,
+					"b.go": `package p
 
 func (f *Foo) B() {}
+
+//nolint:methodfilecheck // Kept here.
+func newFoo() *Foo { return nil }
+
+func (f *Foo) C() {}
 `,
 				},
 				map[string]string{
@@ -188,10 +284,12 @@ type Foo struct{}
 func (f *Foo) A() {}
 
 func (f *Foo) B() {}
+
+func (f *Foo) C() {}
 `,
 					"b.go": `package p
 
-//nolint:methodfilecheck // Kept beside its only caller.
+//nolint:methodfilecheck // Kept here.
 func newFoo() *Foo { return nil }
 `,
 				},
@@ -382,54 +480,64 @@ func (f *Foo) B() {}
 			})
 		}
 	})
-	t.Run("nolinted declaration in run", func(t *testing.T) {
+	t.Run("nolinted free function inside a reopening run", func(t *testing.T) {
 		t.Parallel()
-		// A fix moves a whole run, free functions inside it included; a run holding
-		// a covered declaration keeps no fix, so nothing moves.
-		cases := []struct {
-			name string
-			b    string
-		}{
-			{"nolinted method", `package p
+		// A fix within a file moves the declarations between the methods too.
+		files := map[string]string{"a.go": `package p
+
+type Foo struct{}
+
+func (f *Foo) A() {}
+
+type Bar struct{}
+
+func (b *Bar) A() {}
 
 func (f *Foo) B() {}
 
 //nolint:methodfilecheck // Kept here.
-func (f *Foo) C() {}
-`},
-			{"nolinted constructor", `package p
-
-func (f *Foo) B() {}
-
-//nolint:methodfilecheck // Kept here.
-func newFoo() *Foo { return nil }
+func helper() {}
 
 func (f *Foo) C() {}
-`},
+`}
+		pkg := pkgFromFiles(t, files)
+		vs, err := FixPackage(pkg)
+		if err == nil || !strings.Contains(err.Error(), "no fix can be applied") {
+			t.Fatalf("expected a no-fix error, got %v", err)
 		}
-		for _, c := range cases {
-			t.Run(c.name, func(t *testing.T) {
-				t.Parallel()
-				files := map[string]string{
-					"a.go": `package p
+		if len(vs) != 1 || vs[0].Fix != nil || !strings.Contains(vs[0].Message, "to keep Foo methods contiguous") {
+			t.Fatalf("got %s", joinViolations(vs))
+		}
+		wantFiles(t, pkg.Dir, files)
+	})
+	t.Run("nolinted method among adjacent methods", func(t *testing.T) {
+		t.Parallel()
+		// A fix moves adjacent methods together; a covered one among them leaves
+		// no fix, so nothing moves.
+		files := map[string]string{
+			"a.go": `package p
 
 type Foo struct{}
 
 func (f *Foo) A() {}
 `,
-					"b.go": c.b,
-				}
-				pkg := pkgFromFiles(t, files)
-				vs, err := FixPackage(pkg)
-				if err == nil || !strings.Contains(err.Error(), "no fix can be applied") {
-					t.Fatalf("expected a no-fix error, got %v", err)
-				}
-				if len(vs) != 1 || vs[0].Fix != nil || !strings.Contains(vs[0].Message, "method Foo.B: move after") {
-					t.Fatalf("got %s", joinViolations(vs))
-				}
-				wantFiles(t, pkg.Dir, files)
-			})
+			"b.go": `package p
+
+func (f *Foo) B() {}
+
+//nolint:methodfilecheck // Kept here.
+func (f *Foo) C() {}
+`,
 		}
+		pkg := pkgFromFiles(t, files)
+		vs, err := FixPackage(pkg)
+		if err == nil || !strings.Contains(err.Error(), "no fix can be applied") {
+			t.Fatalf("expected a no-fix error, got %v", err)
+		}
+		if len(vs) != 1 || vs[0].Fix != nil || !strings.Contains(vs[0].Message, "method Foo.B: move after") {
+			t.Fatalf("got %s", joinViolations(vs))
+		}
+		wantFiles(t, pkg.Dir, files)
 	})
 }
 
@@ -720,87 +828,38 @@ func helper() string { return strings.ToUpper(os.Args[0]) }
 }
 
 func TestFixPackageEmbedWithoutGoimports(t *testing.T) {
-	// A moved //go:embed variable needs the embed import in the destination,
-	// and the source keeps it while one of its directives remains. The
-	// destination's unrelated blank import does not clash.
+	// A //go:embed variable between methods stays. When the methods were the last
+	// users of the embed import's name or alias, the directive keeps the import,
+	// which becomes blank.
 	t.Setenv("PATH", t.TempDir())
 	pkg := pkgFromFiles(t, map[string]string{
 		"a.go": `package p
 
-import _ "net/http/pprof"
-
 type Foo struct{}
-
-func (f *Foo) A() {}
 `,
 		"b.go": `package p
 
-import _ "embed"
+import "embed"
 
-func (f *Foo) B() string { return data }
-
-//go:embed b.go
-var data string
-
-func (f *Foo) C() {}
+func (f *Foo) A(fs embed.FS) {}
 
 //go:embed a.go
-var other string
+var single string
+
+func (f *Foo) B() string { return single }
 `,
 		"c.go": `package p
-
-import _ "embed"
 
 type Bar struct{}
 `,
 		"d.go": `package p
 
-import _ "embed"
-
-func (b *Bar) D() string { return text }
-
-//go:embed d.go
-var text string
-
-func (b *Bar) E() {}
-`,
-		// The source keeps a directive but no use of the embed name, by name
-		// or alias: its import becomes blank.
-		"e.go": `package p
-
-type Baz struct{}
-`,
-		"f.go": `package p
-
-import "embed"
-
-func (z *Baz) F() {}
-
-//go:embed e.go
-var files embed.FS
-
-func (z *Baz) G() {}
-
-//go:embed f.go
-var single string
-`,
-		"g.go": `package p
-
-type Qux struct{}
-`,
-		"h.go": `package p
-
 import em "embed"
 
-func (q *Qux) H() {}
+func (b *Bar) A(fs em.FS) {}
 
-//go:embed g.go
-var aliased em.FS
-
-func (q *Qux) I() {}
-
-//go:embed h.go
-var aliasedSingle string
+//go:embed c.go
+var aliased string
 `,
 	})
 	vs, err := FixPackage(pkg)
@@ -810,83 +869,35 @@ var aliasedSingle string
 	wantFiles(t, pkg.Dir, map[string]string{
 		"a.go": `package p
 
-import (
-	_ "embed"
-	_ "net/http/pprof"
-)
+import "embed"
 
 type Foo struct{}
 
-func (f *Foo) A() {}
+func (f *Foo) A(fs embed.FS) {}
 
-func (f *Foo) B() string { return data }
-
-//go:embed b.go
-var data string
-
-func (f *Foo) C() {}
+func (f *Foo) B() string { return single }
 `,
 		"b.go": `package p
 
 import _ "embed"
 
 //go:embed a.go
-var other string
+var single string
 `,
 		"c.go": `package p
 
-import _ "embed"
+import em "embed"
 
 type Bar struct{}
 
-func (b *Bar) D() string { return text }
-
-//go:embed d.go
-var text string
-
-func (b *Bar) E() {}
+func (b *Bar) A(fs em.FS) {}
 `,
 		"d.go": `package p
-`,
-		"e.go": `package p
-
-import "embed"
-
-type Baz struct{}
-
-func (z *Baz) F() {}
-
-//go:embed e.go
-var files embed.FS
-
-func (z *Baz) G() {}
-`,
-		"f.go": `package p
 
 import _ "embed"
 
-//go:embed f.go
-var single string
-`,
-		"g.go": `package p
-
-import em "embed"
-
-type Qux struct{}
-
-func (q *Qux) H() {}
-
-//go:embed g.go
-var aliased em.FS
-
-func (q *Qux) I() {}
-`,
-		"h.go": `package p
-
-import _ "embed"
-
-//go:embed h.go
-var aliasedSingle string
+//go:embed c.go
+var aliased string
 `,
 	})
 }

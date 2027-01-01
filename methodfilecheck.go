@@ -88,11 +88,13 @@ func ListPackages(patterns []string) ([]Package, error) {
 	return pkgs, nil
 }
 
-// Check parses the package files and returns one Violation per misplaced
-// method run, sorted by file then line. It drops the violations that a nolint
+// Check parses the package files and returns the misplaced methods and
+// constructors, sorted by file then line. Each group of adjacent methods in
+// another file than their type is one [Violation]; within a file, each method
+// run is one. Check drops the violations that a nolint
 // directive naming methodfilecheck suppresses, the way golangci-lint does: the
 // directive covers the declaration it annotates or the line it ends. A
-// violation whose fix would move a covered declaration, such as a run of
+// violation whose fix would move a covered declaration, such as a group of
 // methods holding one, keeps no [Fix], so [FixPackage] leaves it in place and
 // reports it.
 func Check(pkg *Package) ([]Violation, error) {
