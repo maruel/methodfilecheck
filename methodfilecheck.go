@@ -2,7 +2,7 @@
 // source code is governed by the Apache v2 license that can be found in the
 // LICENSE file.
 
-// Checker entry point: package listing, syntax and type checks, violation reporting
+// Checker entry point: package listing, syntax checks, violation reporting
 
 // Package methodfilecheck reports methods whose receiver type is declared in
 // another source file in the same package, and method blocks interleaved with
@@ -39,6 +39,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // Package describes one Go package to check or fix.
@@ -59,17 +60,10 @@ func ListPackages(patterns []string) ([]Package, error) {
 	if len(patterns) == 0 {
 		patterns = []string{"./..."}
 	}
-	args := append([]string{"list", "-json"}, patterns...)
-	cmd := exec.Command("go", args...) //nolint:noctx // Package listing has no caller context.
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	// -find skips resolving the imports, which takes most of the time.
+	out, err := goList("", append([]string{"-find", "-json=ImportPath,Dir,GoFiles,CgoFiles,TestGoFiles,XTestGoFiles,Error"}, patterns...))
 	if err != nil {
-		msg := bytes.TrimSpace(stderr.Bytes())
-		if len(msg) == 0 {
-			msg = bytes.TrimSpace(out)
-		}
-		return nil, fmt.Errorf("go %s: %w\n%s", strings.Join(args, " "), err, msg)
+		return nil, err
 	}
 	dec := jsontext.NewDecoder(bytes.NewReader(out))
 	var pkgs []Package
@@ -101,19 +95,23 @@ func Check(pkg *Package) ([]Violation, error) {
 	fset := token.NewFileSet()
 	var violations []Violation
 	for _, names := range [][]string{slices.Concat(pkg.GoFiles, pkg.CgoFiles), pkg.TestGoFiles, pkg.XTestGoFiles} {
-		var files []*file
-		for _, name := range names {
-			path := filepath.Join(pkg.Dir, name)
-			f, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
-			if err != nil {
-				return nil, fmt.Errorf("parse %s: %w", path, err)
-			}
-			if ast.IsGenerated(f) {
-				continue
-			}
-			files = append(files, newFile(fset, f))
+		files := make([]*ast.File, len(names))
+		errs := make([]error, len(names))
+		var wg sync.WaitGroup
+		for i, name := range names {
+			wg.Go(func() {
+				path := filepath.Join(pkg.Dir, name)
+				var err error
+				if files[i], err = parser.ParseFile(fset, path, nil, parser.ParseComments); err != nil {
+					errs[i] = fmt.Errorf("parse %s: %w", path, err)
+				}
+			})
 		}
-		violations = append(violations, checkGroup(files)...)
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
+			return nil, err
+		}
+		violations = append(violations, CheckSyntax(fset, files)...)
 	}
 	slices.SortFunc(violations, func(a, b Violation) int {
 		if c := strings.Compare(a.File, b.File); c != 0 {
@@ -137,4 +135,22 @@ func CheckSyntax(fset *token.FileSet, files []*ast.File) []Violation {
 		parsed = append(parsed, newFile(fset, f))
 	}
 	return checkGroup(parsed)
+}
+
+// goList runs go list in dir, or in the working directory when dir is "", and
+// returns its output.
+func goList(dir string, args []string) ([]byte, error) {
+	cmd := exec.Command("go", append([]string{"list"}, args...)...) //nolint:noctx // The exported functions have no caller context.
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		msg := bytes.TrimSpace(stderr.Bytes())
+		if len(msg) == 0 {
+			msg = bytes.TrimSpace(out)
+		}
+		return nil, fmt.Errorf("go list %s: %w\n%s", strings.Join(args, " "), err, msg)
+	}
+	return out, nil
 }

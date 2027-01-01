@@ -26,3 +26,9 @@
 - When `-fix` stops because moved code uses an import name that the destination
   declares for another path, run it again: the first run drops the import if it
   is no longer used. If the error persists, resolve the clash by hand.
+- `-fix` keeps the package that moved code imports without an alias when its name
+  differs from its path, such as package `api` at `example.com/apiv2`, and
+  gives that import an explicit name. goimports could pick another package
+  named `api`.
+- The command runs about twice as fast. It no longer resolves the imports of the
+  packages it lists, so a missing dependency no longer stops it.

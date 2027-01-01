@@ -824,6 +824,88 @@ func helper() string { return strings.ToUpper(os.Args[0]) }
 	})
 }
 
+func TestFixPackageImportNames(t *testing.T) {
+	t.Parallel()
+	// Package api lives in apifoo; goimports alone picks the other package api.
+	pkg := pkgFromFiles(t, map[string]string{
+		"a.go": `package p
+
+type Foo struct{}
+`,
+		"b.go": `package p
+
+import "example.com/m/apifoo"
+
+func (f *Foo) A(o api.Option) {}
+`,
+		"c.go": `package p
+
+import (
+	"strings"
+
+	// The API options.
+	// Second line.
+	"example.com/m/apifoo"
+)
+
+type Bar struct{ o api.Option }
+
+var _ = strings.ToUpper
+`,
+		"d.go": `package p
+
+import "example.com/m/apifoo"
+
+func (b *Bar) A(o api.Option) {}
+
+func helper(o api.Option) {}
+`,
+	})
+	write(t, filepath.Join(pkg.Dir, "go.mod"), "module example.com/m\n\ngo 1.27\n")
+	for _, dir := range []string{"apifoo", "api"} {
+		if err := os.Mkdir(filepath.Join(pkg.Dir, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(pkg.Dir, dir, "api.go"), "package api\n\ntype Option struct{}\n")
+	}
+	if vs, err := FixPackage(pkg); err != nil {
+		t.Fatalf("violations remaining:\n%s\nerr: %v", joinViolations(vs), err)
+	}
+	wantFiles(t, pkg.Dir, map[string]string{
+		"a.go": `package p
+
+import api "example.com/m/apifoo"
+
+type Foo struct{}
+
+func (f *Foo) A(o api.Option) {}
+`,
+		"b.go": "package p\n",
+		"c.go": `package p
+
+import (
+	"strings"
+
+	// The API options.
+	// Second line.
+	api "example.com/m/apifoo"
+)
+
+type Bar struct{ o api.Option }
+
+func (b *Bar) A(o api.Option) {}
+
+var _ = strings.ToUpper
+`,
+		"d.go": `package p
+
+import api "example.com/m/apifoo"
+
+func helper(o api.Option) {}
+`,
+	})
+}
+
 func TestFixPackageEmbed(t *testing.T) {
 	t.Parallel()
 	// A //go:embed variable between methods stays. When the methods were the last

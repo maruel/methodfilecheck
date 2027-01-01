@@ -36,18 +36,19 @@ const maxFixPasses = 1024
 // FixPackage reorders the package files on disk until [Check] reports no violation.
 // It returns the violations that remain when it cannot make progress. Each
 // moved block keeps its doc comment and the edited files are rewritten gofmt
-// clean. The destination gets the import specs that the moved code uses:
-// aliased imports, and unaliased imports whose package name is the one
-// goimports assumes from the import path. On every return path, FixPackage then
-// fixes and groups the imports of the edited files the way the goimports command
-// does, which drops those the source no longer uses. A pass computes all its
-// edits before writing any, so an edit that fails leaves the files of its pass
-// untouched. An edit fails when the moved code uses an import name that the
+// clean. The destination gets the import specs that the moved code uses. An
+// unaliased import gets an explicit name when its package name differs from the
+// one goimports assumes from the import path. On every return path, FixPackage
+// then fixes and groups the imports of the edited files the way the goimports
+// command does, which drops those the source no longer uses. A pass computes all
+// its edits before writing any, so an edit that fails leaves the files of its
+// pass untouched. An edit fails when the moved code uses an import name that the
 // destination declares for another path, even if only code that an earlier pass
 // moved away used that import. Since the import is then dropped, a second call
 // succeeds.
 func FixPackage(pkg *Package) (vs []Violation, err error) {
 	var touched []string
+	names := packageNames{dir: pkg.Dir}
 	defer func() {
 		err = errors.Join(err, fixImports(touched))
 	}()
@@ -78,7 +79,7 @@ func FixPackage(pkg *Package) (vs []Violation, err error) {
 			if _, ok := edits[fix.DstFile]; ok {
 				continue
 			}
-			contents, err := fix.Contents()
+			contents, err := fix.contents(&names)
 			if err != nil {
 				return vs, err
 			}
@@ -161,6 +162,10 @@ func (fix *Fix) LineEdit() (start, end int, replacement []string, ok bool) {
 // touches, keyed by absolute path. The files on disk are left untouched. The
 // source keeps the imports that only the moved code used; [FixPackage] drops them.
 func (fix *Fix) Contents() (map[string][]byte, error) {
+	return fix.contents(&packageNames{dir: filepath.Dir(fix.SrcFile)})
+}
+
+func (fix *Fix) contents(names *packageNames) (map[string][]byte, error) {
 	srcLines, err := readLines(fix.SrcFile)
 	if err != nil {
 		return nil, err
@@ -194,11 +199,14 @@ func (fix *Fix) Contents() (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := names.nameImports(f); err != nil {
+		return nil, err
+	}
 	moved := slices.DeleteFunc(slices.Clone(f.Decls), func(d ast.Decl) bool {
 		return fset.Position(d.Pos()).Line < fix.SrcStart || fset.Position(d.End()).Line > fix.SrcEnd
 	})
 	specs := importsNamed(f, usedNames(moved...))
-	if dst, err = addImports(fix.DstFile, dst, specs); err != nil {
+	if dst, err = names.addImports(fix.DstFile, dst, specs); err != nil {
 		return nil, err
 	}
 	src, err := formatLines(fix.SrcFile, slices.Delete(slices.Clone(srcLines), fix.SrcStart-1, fix.SrcEnd))
@@ -262,31 +270,64 @@ func usedNames(decls ...ast.Decl) map[string]struct{} {
 	return used
 }
 
-// importsNamed returns the import specs of f that declare one of names. An
-// unaliased import whose package name differs from its assumed name, such as
-// package api at example.com/apiv2, is missed; goimports then picks a package by
-// name, which may be another one.
-func importsNamed(f *ast.File, names map[string]struct{}) []importSpec {
-	var specs []importSpec
+// packageNames resolves import paths to package names, as seen from dir.
+type packageNames struct {
+	dir   string
+	names map[string]string // by import path, "" when the package is not found
+}
+
+// nameImports gives an explicit name to the unaliased imports of f whose
+// package name differs from the assumed one, such as package api at
+// example.com/apiv2, so that the name can be matched with the code that uses it.
+// It only runs go list when f uses a name that no import declares while another
+// import looks unused.
+func (p *packageNames) nameImports(f *ast.File) error {
+	missing := usedNames(f.Decls...)
+	var unused []*ast.ImportSpec
 	for _, imp := range f.Imports {
 		s := newImportSpec(imp)
-		if _, ok := names[s.localName()]; ok {
-			specs = append(specs, s)
+		if _, ok := missing[s.localName()]; ok {
+			delete(missing, s.localName())
+		} else if s.Name == "" && s.Path != "C" {
+			unused = append(unused, imp)
 		}
 	}
-	return specs
+	if len(missing) == 0 || len(unused) == 0 {
+		return nil
+	}
+	var unknown []string
+	for _, imp := range unused {
+		s := newImportSpec(imp)
+		if _, ok := p.names[s.Path]; !ok {
+			unknown = append(unknown, s.Path)
+		}
+	}
+	if err := p.load(unknown); err != nil {
+		return err
+	}
+	for _, imp := range unused {
+		name := p.names[newImportSpec(imp).Path]
+		if _, ok := missing[name]; ok {
+			// The position keeps the comments and groups of the imports in place.
+			imp.Name = &ast.Ident{Name: name, NamePos: imp.Pos()}
+		}
+	}
+	return nil
 }
 
 // addImports adds the import specs missing from the file contents src and
 // returns the result gofmt clean. It fails when the file already declares one
 // of their names for another import path.
-func addImports(name string, src []byte, specs []importSpec) ([]byte, error) {
+func (p *packageNames) addImports(name string, src []byte, specs []importSpec) ([]byte, error) {
 	if len(specs) == 0 {
 		return src, nil
 	}
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
 	if err != nil {
+		return nil, err
+	}
+	if err := p.nameImports(f); err != nil {
 		return nil, err
 	}
 	for _, s := range specs {
@@ -301,6 +342,36 @@ func addImports(name string, src []byte, specs []importSpec) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+func (p *packageNames) load(paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	if p.names == nil {
+		p.names = map[string]string{}
+	}
+	out, err := goList(p.dir, append([]string{"-e", "-find", "-f", "{{.ImportPath}} {{.Name}}", "--"}, paths...))
+	if err != nil {
+		return err
+	}
+	for line := range strings.Lines(string(out)) {
+		importPath, name, _ := strings.Cut(strings.TrimSpace(line), " ")
+		p.names[importPath] = name
+	}
+	return nil
+}
+
+// importsNamed returns the import specs of f that declare one of names.
+func importsNamed(f *ast.File, names map[string]struct{}) []importSpec {
+	var specs []importSpec
+	for _, imp := range f.Imports {
+		s := newImportSpec(imp)
+		if _, ok := names[s.localName()]; ok {
+			specs = append(specs, s)
+		}
+	}
+	return specs
 }
 
 // hasImport reports whether f declares the name of s for its path. It fails

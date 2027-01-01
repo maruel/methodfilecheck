@@ -17,7 +17,7 @@ Generated from first-line comments by `scripts/update_agents_file_index.py`. Do 
 - `fix.go`: Automatic fixes for misplaced Go methods.
 - `fix_test.go`: Tests for automatic method placement fixes.
 - `list_test.go`: Tests for Go package discovery.
-- `methodfilecheck.go`: Checker entry point: package listing, syntax and type checks, violation reporting
+- `methodfilecheck.go`: Checker entry point: package listing, syntax checks, violation reporting
 - `plugin.go`: This file provides methodfilecheck as a golangci-lint module plugin. Point
 - `plugin_test.go`: Tests for golangci-lint plugin registration.
 - `pyproject.toml`: Locked Python development tools and repository script checks.

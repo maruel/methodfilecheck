@@ -15,6 +15,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
+	"sync"
 
 	"github.com/maruel/methodfilecheck"
 )
@@ -28,6 +30,12 @@ func main() {
 	}
 }
 
+// result is the outcome of checking one package.
+type result struct {
+	violations []methodfilecheck.Violation
+	err        error
+}
+
 // run checks the packages matched by patterns, or fixes them in place, and
 // writes one diagnostic line per remaining violation to stderr.
 func run(patterns []string, fix bool) error {
@@ -35,14 +43,23 @@ func run(patterns []string, fix bool) error {
 	if err != nil {
 		return err
 	}
-	var violations int
+	checks := make([]result, len(pkgs))
+	var wg sync.WaitGroup
+	limit := make(chan struct{}, runtime.GOMAXPROCS(0))
 	for i := range pkgs {
-		pkg := &pkgs[i]
-		var vs []methodfilecheck.Violation
-		if fix {
-			vs, err = methodfilecheck.FixPackage(pkg)
-		} else {
-			vs, err = methodfilecheck.Check(pkg)
+		wg.Go(func() {
+			limit <- struct{}{}
+			defer func() { <-limit }()
+			checks[i].violations, checks[i].err = methodfilecheck.Check(&pkgs[i])
+		})
+	}
+	wg.Wait()
+	var violations int
+	for i, c := range checks {
+		vs, err := c.violations, c.err
+		if fix && err == nil && len(vs) != 0 {
+			// Not in parallel: fixing imports may read the other packages.
+			vs, err = methodfilecheck.FixPackage(&pkgs[i])
 		}
 		// A fix that gets stuck still lists the violations left to resolve.
 		for i := range vs {
