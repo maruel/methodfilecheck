@@ -67,6 +67,9 @@ func run(patterns []string, fix bool) error {
 				return err
 			}
 		}
+		// TODO: go on with the other packages and join the errors. One package that
+		// cannot be parsed or fixed hides the violations of those after it, and
+		// -fix leaves them unfixed.
 		if err != nil {
 			return err
 		}

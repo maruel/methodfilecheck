@@ -9,7 +9,9 @@ package methodfilecheck
 import (
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/token"
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -68,24 +70,33 @@ type file struct {
 	fset    *token.FileSet
 	path    string // absolute, cleaned
 	f       *ast.File
-	guarded bool // carries a //go:build constraint
+	guarded bool // only some builds include it, by its name or //go:build
 	test    bool // a _test.go file
 	cgo     bool // imports "C"
 }
 
 func newFile(fset *token.FileSet, f *ast.File) *file {
+	path := cleanPath(fset.Position(f.Pos()).Filename)
 	return &file{
 		fset:    fset,
-		path:    cleanPath(fset.Position(f.Pos()).Filename),
+		path:    path,
 		f:       f,
-		guarded: hasBuildConstraint(f),
-		test:    strings.HasSuffix(fset.Position(f.Pos()).Filename, "_test.go"),
+		guarded: hasBuildConstraint(path, f),
+		test:    strings.HasSuffix(path, "_test.go"),
 		cgo:     slices.ContainsFunc(f.Imports, func(imp *ast.ImportSpec) bool { return newImportSpec(imp).Path == "C" }),
 	}
 }
 
 // needsPreamble reports whether fn depends on the cgo preamble of its file,
 // because it uses C or is exported to C, so it cannot move to another file.
+//
+// TODO: keep -fix from breaking a package that also builds without cgo when its
+// cgo files lack //go:build cgo. Keep a method or constructor in place when it
+// uses a declaration that only cgo files hold, such as a helper that wraps a C
+// call; when it is in a cgo file and a !cgo file declares it too; or when its
+// type is in a cgo file and a !cgo file declares that type too. Check all three
+// by building with CGO_ENABLED=0 after -fix, then remove the advice to add the
+// constraint from the package doc and README.md.
 func (f *file) needsPreamble(fn *ast.FuncDecl) bool {
 	if !f.cgo {
 		return false
@@ -562,7 +573,21 @@ func resultName(decl ast.Decl, nameOf func(ast.Expr) string) string {
 	return name
 }
 
-func hasBuildConstraint(f *ast.File) bool {
+// hasBuildConstraint reports whether the file f at path has a //go:build
+// constraint or a name that limits it to a platform, such as foo_linux.go.
+func hasBuildConstraint(path string, f *ast.File) bool {
+	// A name that limits a file to a platform never matches the platform "none".
+	// The fixed contents leave only the name to decide.
+	ctxt := build.Context{
+		GOOS:   "none",
+		GOARCH: "none",
+		OpenFile: func(string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("package p\n")), nil
+		},
+	}
+	if ok, _ := ctxt.MatchFile(filepath.Split(path)); !ok { // Reading the fixed contents cannot fail.
+		return true
+	}
 	for _, group := range f.Comments {
 		for _, comment := range group.List {
 			if strings.HasPrefix(comment.Text, "//go:build") {

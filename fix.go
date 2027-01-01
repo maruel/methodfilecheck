@@ -281,6 +281,12 @@ type packageNames struct {
 // example.com/apiv2, so that the name can be matched with the code that uses it.
 // It only runs go list when f uses a name that no import declares while another
 // import looks unused.
+//
+// TODO: resolve an import whose assumed name f uses for something else, such as
+// a variable apiv2 of another file. The import does not look unused then, so -fix
+// can leave a file that does not compile. Load the names of all unaliased
+// imports when f uses a name that neither an import nor the package declares;
+// testing only the former would run go list for every use of a package variable.
 func (p *packageNames) nameImports(f *ast.File) error {
 	missing := usedNames(f.Decls...)
 	var unused []*ast.ImportSpec
@@ -318,6 +324,11 @@ func (p *packageNames) nameImports(f *ast.File) error {
 // addImports adds the import specs missing from the file contents src and
 // returns the result gofmt clean. It fails when the file already declares one
 // of their names for another import path.
+//
+// TODO: when a name clashes, remove the existing import if the file did not use
+// it before the move, so that FixPackage no longer stops and needs a second
+// call. Keeping both imports does not compile. Then remove that case from the
+// FixPackage doc.
 func (p *packageNames) addImports(name string, src []byte, specs []importSpec) ([]byte, error) {
 	if len(specs) == 0 {
 		return src, nil

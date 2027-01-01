@@ -32,3 +32,6 @@
   named `api`.
 - The command runs about twice as fast. It no longer resolves the imports of the
   packages it lists, so a missing dependency no longer stops it.
+- Files that their name limits to a platform, such as `foo_linux.go`, are only
+  checked against themselves, like files with a `//go:build` constraint. Before,
+  `-fix` moved their methods to other files, which broke the other platforms.

@@ -674,22 +674,28 @@ func TestReceiverTypeName(t *testing.T) {
 func TestHasBuildConstraint(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
-		src  string
-		want bool
+		name, src string
+		want      bool
 	}{
-		{"package p\n", false},
-		{"//go:build linux\n\npackage p\n", true},
-		{"// +build linux\n\npackage p\n", false},
-		{"// just a comment\n\npackage p\n", false},
+		{"a.go", "package p\n", false},
+		{"a.go", "//go:build linux\n\npackage p\n", true},
+		{"a.go", "// +build linux\n\npackage p\n", false},
+		{"a.go", "// just a comment\n\npackage p\n", false},
+		{"a_linux.go", "package p\n", true},
+		{"a_windows_arm64.go", "package p\n", true},
+		{"a_darwin_test.go", "package p\n", true},
+		{"a_test.go", "package p\n", false},
+		{"a_server.go", "package p\n", false},
+		{"linux.go", "package p\n", false},
 	}
 	for _, c := range cases {
 		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, "a.go", c.src, parser.ParseComments)
+		f, err := parser.ParseFile(fset, c.name, c.src, parser.ParseComments)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := hasBuildConstraint(f); got != c.want {
-			t.Errorf("%q: got %v, want %v", c.src, got, c.want)
+		if got := hasBuildConstraint(filepath.Join("dir", c.name), f); got != c.want {
+			t.Errorf("%s %q: got %v, want %v", c.name, c.src, got, c.want)
 		}
 	}
 }

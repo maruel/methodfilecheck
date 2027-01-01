@@ -61,7 +61,8 @@ them to the plugin, which skips generated files.
   into or out of a file that imports `"C"`. If the package also builds without
   cgo, mark its cgo files with `//go:build cgo`; otherwise `-fix` can break those
   builds.
-- Files with `//go:build` constraints are only checked against themselves, and
+- Files with `//go:build` constraints, and files that their name limits to a
+  platform, such as `foo_linux.go`, are only checked against themselves, and
   generated files are skipped. XTest files form their own package group, since
   methods cannot move between them.
 
