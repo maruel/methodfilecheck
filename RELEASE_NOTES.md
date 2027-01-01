@@ -17,3 +17,12 @@
   those that use `C` or carry an `//export` directive. If a package also
   builds without cgo, add `//go:build cgo` to its cgo files before you run
   `-fix`; otherwise a move can break those builds.
+- `-fix` and `FixPackage` have goimports built in and no longer look for it in
+  `PATH`. Without an installed goimports, the edited files now also get their
+  imports grouped and the missing ones added.
+- `Fix.Contents` keeps the source file's imports that only the moved code used.
+  Run `imports.Process` from `golang.org/x/tools/imports` on the result to drop
+  them, as `FixPackage` does.
+- When `-fix` stops because moved code uses an import name that the destination
+  declares for another path, run it again: the first run drops the import if it
+  is no longer used. If the error persists, resolve the clash by hand.

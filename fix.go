@@ -17,7 +17,6 @@ import (
 	"go/token"
 	"maps"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -26,6 +25,7 @@ import (
 	"unicode"
 
 	"golang.org/x/tools/go/ast/astutil"
+	"golang.org/x/tools/imports"
 )
 
 // maxFixPasses bounds the fix loop. Each pass applies every fix whose files do
@@ -38,17 +38,18 @@ const maxFixPasses = 1024
 // moved block keeps its doc comment and the edited files are rewritten gofmt
 // clean. The destination gets the import specs that the moved code uses:
 // aliased imports, and unaliased imports whose package name is the one
-// goimports assumes from the import path. The source drops those specs once
-// unused, except that an embed import which a //go:embed directive still
-// requires becomes blank. Imports outside these cases, dot imports included, are
-// left to goimports, which runs on the edited files when available, on every
-// return path, and also regroups the imports. A pass computes all its edits
-// before writing any, so an edit that fails leaves the files of its pass
-// untouched.
+// goimports assumes from the import path. On every return path, FixPackage then
+// fixes and groups the imports of the edited files the way the goimports command
+// does, which drops those the source no longer uses. A pass computes all its
+// edits before writing any, so an edit that fails leaves the files of its pass
+// untouched. An edit fails when the moved code uses an import name that the
+// destination declares for another path, even if only code that an earlier pass
+// moved away used that import. Since the import is then dropped, a second call
+// succeeds.
 func FixPackage(pkg *Package) (vs []Violation, err error) {
 	var touched []string
 	defer func() {
-		err = errors.Join(err, runGoimports(touched))
+		err = errors.Join(err, fixImports(touched))
 	}()
 	seen := map[string]struct{}{}
 	for range maxFixPasses {
@@ -157,7 +158,8 @@ func (fix *Fix) LineEdit() (start, end int, replacement []string, ok bool) {
 }
 
 // Contents returns the gofmt-clean replacement contents for the files the fix
-// touches, keyed by absolute path. The files on disk are left untouched.
+// touches, keyed by absolute path. The files on disk are left untouched. The
+// source keeps the imports that only the moved code used; [FixPackage] drops them.
 func (fix *Fix) Contents() (map[string][]byte, error) {
 	srcLines, err := readLines(fix.SrcFile)
 	if err != nil {
@@ -201,9 +203,6 @@ func (fix *Fix) Contents() (map[string][]byte, error) {
 	}
 	src, err := formatLines(fix.SrcFile, slices.Delete(slices.Clone(srcLines), fix.SrcStart-1, fix.SrcEnd))
 	if err != nil {
-		return nil, err
-	}
-	if src, err = pruneImports(fix.SrcFile, src, specs); err != nil {
 		return nil, err
 	}
 	return map[string][]byte{fix.DstFile: dst, fix.SrcFile: src}, nil
@@ -265,7 +264,8 @@ func usedNames(decls ...ast.Decl) map[string]struct{} {
 
 // importsNamed returns the import specs of f that declare one of names. An
 // unaliased import whose package name differs from its assumed name, such as
-// package api at example.com/apiv2, is missed; goimports resolves it.
+// package api at example.com/apiv2, is missed; goimports then picks a package by
+// name, which may be another one.
 func importsNamed(f *ast.File, names map[string]struct{}) []importSpec {
 	var specs []importSpec
 	for _, imp := range f.Imports {
@@ -296,54 +296,6 @@ func addImports(name string, src []byte, specs []importSpec) ([]byte, error) {
 			astutil.AddNamedImport(fset, f, s.Name, s.Path)
 		}
 	}
-	return formatFile(fset, f)
-}
-
-// pruneImports removes from the file contents src the import specs among
-// specs that its declarations no longer reference, and returns the result
-// gofmt clean. While a //go:embed directive remains, an embed import whose
-// name is no longer referenced becomes the blank import _ "embed".
-// A removed spec's comments follow astutil.DeleteNamedImport, as with
-// goimports: a doc comment stays in the import block and a trailing comment
-// is dropped.
-func pruneImports(name string, src []byte, specs []importSpec) ([]byte, error) {
-	if len(specs) == 0 {
-		return src, nil
-	}
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
-	if err != nil {
-		return nil, err
-	}
-	used := usedNames(f.Decls...)
-	embeds := hasEmbed(f)
-	for _, s := range specs {
-		if _, ok := used[s.localName()]; ok {
-			continue
-		}
-		astutil.DeleteNamedImport(fset, f, s.Name, s.Path)
-		if s.Path == "embed" && embeds {
-			// The remaining directives need the package, not its name.
-			astutil.AddNamedImport(fset, f, "_", "embed")
-		}
-	}
-	return formatFile(fset, f)
-}
-
-// hasEmbed reports whether f holds a //go:embed directive, which requires the
-// embed import.
-func hasEmbed(f *ast.File) bool {
-	for _, g := range f.Comments {
-		for _, c := range g.List {
-			if strings.HasPrefix(c.Text, "//go:embed ") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func formatFile(fset *token.FileSet, f *ast.File) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := format.Node(&buf, fset, f); err != nil {
 		return nil, err
@@ -417,19 +369,19 @@ func readLines(name string) ([]string, error) {
 	return out, nil
 }
 
-// runGoimports rewrites the touched files with goimports when it is installed
-// so imports follow the moved code. Missing goimports is not an error.
-func runGoimports(paths []string) error {
-	if len(paths) == 0 {
-		return nil
+// fixImports rewrites each file with its imports fixed and grouped the way the
+// goimports command does.
+func fixImports(paths []string) error {
+	var errs []error
+	for _, p := range paths {
+		content, err := imports.Process(p, nil, nil)
+		if err == nil {
+			// The file exists, so it keeps its mode.
+			err = os.WriteFile(p, content, 0o600)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("fix imports: %w", err))
+		}
 	}
-	bin, err := exec.LookPath("goimports")
-	if err != nil {
-		return nil //nolint:nilerr // goimports is optional
-	}
-	args := append([]string{"-w"}, paths...)
-	if out, err := exec.Command(bin, args...).CombinedOutput(); err != nil { //nolint:noctx // FixPackage has no caller context.
-		return fmt.Errorf("goimports: %w\n%s", err, bytes.TrimSpace(out))
-	}
-	return nil
+	return errors.Join(errs...)
 }

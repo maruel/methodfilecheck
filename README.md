@@ -9,9 +9,8 @@ may sit between `T` and its methods.
 Every violation comes with a mechanical fix, so the code can be reordered
 automatically: moved blocks keep their doc comments and the import specs they
 use, aliases included, the source file drops the imports it no longer uses,
-edited files are rewritten gofmt clean, and goimports runs on them when
-installed to regroup the imports and resolve the package names the fixer cannot
-infer.
+edited files are rewritten gofmt clean, and their imports are fixed and grouped
+the way goimports does. goimports itself does not need to be installed.
 
 A move to another file takes only methods and constructors. Other declarations
 between the methods, such as helpers, tests, types and variables, stay in their

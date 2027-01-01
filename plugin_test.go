@@ -52,9 +52,7 @@ func TestSuggestedEdits(t *testing.T) {
 	dir := t.TempDir()
 	src := "package p\n\ntype Foo struct{}\n\nfunc helper() {}\n\nfunc (f *Foo) A() {}\n"
 	path := filepath.Join(dir, "a.go")
-	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	write(t, path, src)
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
 	if err != nil {

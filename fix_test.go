@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"go/format"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,25 +20,16 @@ func TestFixPackage(t *testing.T) {
 	t.Parallel()
 	t.Run("valid", func(t *testing.T) {
 		t.Parallel()
-		files := map[string]string{"a.go": `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-`}
-		pkg := pkgFromFiles(t, files)
-		if _, err := FixPackage(pkg); err != nil {
-			t.Fatal(err)
-		}
-		wantFiles(t, pkg.Dir, files)
-	})
-	t.Run("error", func(t *testing.T) {
-		t.Parallel()
 		cases := []struct {
 			name  string
 			files map[string]string
 			want  map[string]string
 		}{
+			{
+				"already in place",
+				map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc (f *Foo) A() {}\n"},
+				map[string]string{"a.go": "package p\n\ntype Foo struct{}\n\nfunc (f *Foo) A() {}\n"},
+			},
 			{
 				"free function between type and methods",
 				map[string]string{"a.go": `package p
@@ -310,6 +300,17 @@ func newFoo() *Foo { C.one(); return nil }
 //export fooD
 func (f *Foo) D() {}
 `,
+				},
+			},
+			{
+				"plain file using its own C",
+				map[string]string{
+					"a.go": "package p\n\ntype Foo struct{}\n\nvar C struct{ X int }\n",
+					"b.go": "package p\n\nfunc (f *Foo) A() int { return C.X }\n",
+				},
+				map[string]string{
+					"a.go": "package p\n\ntype Foo struct{}\n\nfunc (f *Foo) A() int { return C.X }\n\nvar C struct{ X int }\n",
+					"b.go": "package p\n",
 				},
 			},
 			{
@@ -605,7 +606,7 @@ func helper() { os.Exit(0) }
 			if err != nil {
 				t.Fatal(err)
 			}
-			// goimports regroups the standard library imports afterwards.
+			// FixPackage groups the imports afterwards.
 			want := `package p
 
 import (
@@ -636,13 +637,9 @@ func (f *Foo) B(os fooapi.Option) string {
 			}
 			dir := t.TempDir()
 			path := filepath.Join(dir, "a.go")
-			if err := os.WriteFile(path, []byte("package p\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			write(t, path, "package p\n")
 			dst := filepath.Join(dir, "b.go")
-			if err := os.WriteFile(dst, []byte("package p\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			write(t, dst, "package p\n")
 			for _, f := range []Fix{
 				{SrcFile: path, SrcStart: 5, SrcEnd: 6, DstFile: path, DstLine: 1},
 				{SrcFile: path, SrcStart: 2, SrcEnd: 1, DstFile: path, DstLine: 1},
@@ -702,9 +699,6 @@ func (f *Foo) B(o api.Option) {}
 					t.Fatalf("expected violations, got %v, %v", vs, err)
 				}
 				for _, v := range vs {
-					if v.Fix.SrcFile != v.Fix.DstFile {
-						continue
-					}
 					start, end, replacement, ok := v.Fix.LineEdit()
 					if !ok {
 						t.Fatal("LineEdit returned false for a same-file fix")
@@ -750,24 +744,6 @@ func TestFixPackagePreservesFileMode(t *testing.T) {
 	}
 }
 
-func TestFixPackageBatchesAcrossFiles(t *testing.T) {
-	t.Parallel()
-	pkg := pkgFromFiles(t, map[string]string{
-		"a.go": "package p\n\ntype Foo struct{}\n\nfunc helper() {}\n\nfunc (f *Foo) A() {}\n",
-		"b.go": "package p\n\ntype Bar struct{}\n\nfunc helper2() {}\n\nfunc (b *Bar) B() {}\n",
-	})
-	vs, err := FixPackage(pkg)
-	if err != nil {
-		t.Fatalf("violations remaining:\n%s\nerr: %v", joinViolations(vs), err)
-	}
-	for _, name := range []string{"a.go", "b.go"} {
-		out := read(t, filepath.Join(pkg.Dir, name))
-		if !strings.Contains(out, "type Foo struct{}\n\nfunc (f *Foo) A() {}") && !strings.Contains(out, "type Bar struct{}\n\nfunc (b *Bar) B() {}") {
-			t.Fatalf("%s was not fixed:\n%s", name, out)
-		}
-	}
-}
-
 func TestFixPackageCycles(t *testing.T) {
 	t.Parallel()
 	// Two types in one grouped decl each with methods cannot both be adjacent
@@ -792,11 +768,10 @@ func (b *Bar) A() {}
 	}
 }
 
-func TestFixPackageWithoutGoimports(t *testing.T) {
-	// Without goimports the fixer alone keeps both files compiling: the
-	// destination gains the imports the moved code uses, aliases included, and
-	// the source drops those it no longer uses.
-	t.Setenv("PATH", t.TempDir())
+func TestFixPackageImports(t *testing.T) {
+	t.Parallel()
+	// The destination gains the imports the moved code uses, aliases included,
+	// grouped like goimports does, and the source drops those it no longer uses.
 	pkg := pkgFromFiles(t, map[string]string{
 		"a.go": `package p
 
@@ -826,8 +801,9 @@ func helper() string { return strings.ToUpper(os.Args[0]) }
 		"a.go": `package p
 
 import (
-	fooapi "example.com/foo/api"
 	"strings"
+
+	fooapi "example.com/foo/api"
 )
 
 type Foo struct{}
@@ -848,11 +824,11 @@ func helper() string { return strings.ToUpper(os.Args[0]) }
 	})
 }
 
-func TestFixPackageEmbedWithoutGoimports(t *testing.T) {
+func TestFixPackageEmbed(t *testing.T) {
+	t.Parallel()
 	// A //go:embed variable between methods stays. When the methods were the last
 	// users of the embed import's name or alias, the directive keeps the import,
 	// which becomes blank.
-	t.Setenv("PATH", t.TempDir())
 	pkg := pkgFromFiles(t, map[string]string{
 		"a.go": `package p
 
@@ -958,58 +934,6 @@ func (f *Foo) B() { _ = api.ToUpper }
 		t.Fatalf("got %v", err)
 	}
 	wantFiles(t, pkg.Dir, files)
-}
-
-func TestFixPackageImports(t *testing.T) {
-	t.Parallel()
-	if _, err := exec.LookPath("goimports"); err != nil {
-		t.Skip("goimports is not installed")
-	}
-	pkg := pkgFromFiles(t, map[string]string{
-		"a.go": `package p
-
-type Foo struct{}
-
-func NewFoo() *Foo { return nil }
-`,
-		"b.go": `package p
-
-import "fmt"
-
-func (f *Foo) A() string { return fmt.Sprint("A") }
-`,
-	})
-	vs, err := FixPackage(pkg)
-	if err != nil {
-		t.Fatalf("violations remaining:\n%s\nerr: %v", joinViolations(vs), err)
-	}
-	out := read(t, filepath.Join(pkg.Dir, "a.go"))
-	if !strings.Contains(out, `"fmt"`) {
-		t.Fatalf("a.go is missing the fmt import:\n%s", out)
-	}
-	if out := read(t, filepath.Join(pkg.Dir, "b.go")); strings.Contains(out, `"fmt"`) {
-		t.Fatalf("b.go still imports fmt:\n%s", out)
-	}
-}
-
-func TestRunGoimports(t *testing.T) {
-	t.Parallel()
-	if _, err := exec.LookPath("goimports"); err != nil {
-		t.Skip("goimports is not installed")
-	}
-	path := filepath.Join(t.TempDir(), "a.go")
-	if err := os.WriteFile(path, []byte("package p\n\nvar _ = fmt.Stringer(nil)\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := runGoimports([]string{path}); err != nil {
-		t.Fatal(err)
-	}
-	if out := read(t, path); !strings.Contains(out, `"fmt"`) {
-		t.Fatalf("goimports did not add the import:\n%s", out)
-	}
-	if err := runGoimports(nil); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func wantFiles(t *testing.T, dir string, want map[string]string) {

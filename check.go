@@ -604,7 +604,7 @@ func cleanPath(path string) string {
 	if err != nil {
 		return filepath.Clean(path)
 	}
-	return filepath.Clean(abs)
+	return abs
 }
 
 // rel renders path relative to the working directory when it is a subpath,

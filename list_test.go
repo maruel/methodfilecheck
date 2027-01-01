@@ -32,9 +32,7 @@ func TestListPackages(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		write(t, path, src)
 	}
 	pkgs, err := ListPackages([]string{"./..."})
 	if err != nil {
@@ -70,12 +68,8 @@ func TestListPackages(t *testing.T) {
 func TestListPackagesBrokenSyntax(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module p\n\ngo 1.27\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("package p\nfunc broken( {}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	write(t, filepath.Join(dir, "go.mod"), "module p\n\ngo 1.27\n")
+	write(t, filepath.Join(dir, "a.go"), "package p\nfunc broken( {}\n")
 	pkgs, err := ListPackages([]string{"./..."})
 	if err != nil {
 		t.Fatal(err)
@@ -109,12 +103,8 @@ func TestListPackagesStderrProgress(t *testing.T) {
 	if err := os.MkdirAll(modDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(modDir, "go.mod"), []byte("module p\n\ngo 1.27\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(modDir, "a.go"), []byte("package p\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	write(t, filepath.Join(modDir, "go.mod"), "module p\n\ngo 1.27\n")
+	write(t, filepath.Join(modDir, "a.go"), "package p\n")
 	t.Chdir(modDir)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	pkgs, err := ListPackages([]string{"./..."})

@@ -728,9 +728,7 @@ func pkgFromFiles(t *testing.T, files map[string]string) *Package {
 	dir := t.TempDir()
 	pkg := &Package{ImportPath: "p", Dir: dir}
 	for name, src := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		write(t, filepath.Join(dir, name), src)
 		switch {
 		case strings.HasSuffix(name, "_test.go") && strings.Contains(src, "package p_test"):
 			pkg.XTestGoFiles = append(pkg.XTestGoFiles, name)
