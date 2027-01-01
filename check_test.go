@@ -240,85 +240,6 @@ func parseFoo(s string) (Foo, error) { return Foo{}, nil }
 
 func (f *Foo) A() {}
 `}},
-			{"nolint directive with reason above constructor", map[string]string{
-				"a.go": `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-`,
-				"b.go": `package p
-
-// newFoo builds a Foo.
-//
-//nolint:methodfilecheck // Kept beside its only caller.
-func newFoo() *Foo { return nil }
-`,
-			}},
-			{"inline nolint directive on method", map[string]string{
-				"a.go": `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-`,
-				"b.go": `package p
-
-func (f *Foo) B() {} //nolint:gosec,methodfilecheck
-`,
-			}},
-			{"bare nolint directive", map[string]string{
-				"a.go": `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-`,
-				"b.go": `package p
-
-//nolint
-func newFoo() *Foo { return nil }
-`,
-			}},
-			{"bare nolint directive with reason", map[string]string{
-				"a.go": `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-`,
-				"b.go": `package p
-
-//nolint // Kept beside its only caller.
-func newFoo() *Foo { return nil }
-`,
-			}},
-			{"nolint all directive", map[string]string{
-				"a.go": `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-`,
-				"b.go": `package p
-
-//nolint:all
-func newFoo() *Foo { return nil }
-`,
-			}},
-			{"all inside a nolint list", map[string]string{
-				"a.go": `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-`,
-				"b.go": `package p
-
-//nolint:gosec,all // Kept beside its only caller.
-func newFoo() *Foo { return nil }
-`,
-			}},
 			{"xtest package separate", map[string]string{
 				"a.go": `package p
 
@@ -509,23 +430,6 @@ func MustFoo() Foo { return Foo{} }
 				[]string{"b.go:3: constructor MustFoo for Foo: move after a.go:3 (before Foo methods)"},
 			},
 			{
-				"nolint directive for another linter",
-				map[string]string{
-					"a.go": `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-`,
-					"b.go": `package p
-
-//nolint:gosec // methodfilecheck is not named.
-func newFoo() *Foo { return nil }
-`,
-				},
-				[]string{"b.go:4: constructor newFoo for Foo: move after a.go:3 (before Foo methods)"},
-			},
-			{
 				"method block around its own type",
 				map[string]string{"a.go": `package p
 
@@ -626,16 +530,6 @@ func (f *Foo) C() {}
 				t.Parallel()
 				if got := runCheck(t, c.files); !slices.Equal(got, c.want) {
 					t.Fatalf("got:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(c.want, "\n"))
-				}
-				// Every reported violation must carry a fix.
-				vs, err := Check(pkgFromFiles(t, c.files))
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, v := range vs {
-					if v.Fix == nil {
-						t.Errorf("%s: no fix", &v)
-					}
 				}
 			})
 		}
@@ -842,11 +736,14 @@ func pkgFromFiles(t *testing.T, files map[string]string) *Package {
 			pkg.XTestGoFiles = append(pkg.XTestGoFiles, name)
 		case strings.HasSuffix(name, "_test.go"):
 			pkg.TestGoFiles = append(pkg.TestGoFiles, name)
+		case strings.Contains(src, `import "C"`):
+			pkg.CgoFiles = append(pkg.CgoFiles, name)
 		default:
 			pkg.GoFiles = append(pkg.GoFiles, name)
 		}
 	}
 	slices.Sort(pkg.GoFiles)
+	slices.Sort(pkg.CgoFiles)
 	slices.Sort(pkg.TestGoFiles)
 	slices.Sort(pkg.XTestGoFiles)
 	return pkg

@@ -37,15 +37,9 @@ current examples. Run `make custom-gcl && ./custom-gcl run ./...` here.
 
 The plugin carries suggested fixes for same-file violations, so
 `./custom-gcl run --fix` reorders the code automatically. Cross-file moves are
-report-only there; apply them with `methodfilecheck -fix`.
-
-The command honors nolint directives that cover methodfilecheck
-(`//nolint:methodfilecheck // reason`, a bare `//nolint`, `//nolint:all`) the
-way golangci-lint does: it does not report the declaration a directive
-annotates. Neither `-fix` nor `./custom-gcl run --fix` moves a covered
-declaration. A violation whose fix would carry one along, such as adjacent
-methods that include it, is still reported but has no fix; `-fix` leaves it, lists
-it and exits with an error, so resolve it by hand.
+report-only there; apply them with `methodfilecheck -fix`. Only the command
+checks files that import `"C"`: golangci-lint passes cgo's generated copies of
+them to the plugin, which skips generated files.
 
 ## What it checks
 
@@ -63,6 +57,11 @@ it and exits with an error, so resolve it by hand.
   constructors may sit inside it, another receiver's methods may not.
 - Test-only methods and constructors of a package type stay in their
   `_test.go` file; their methods must be contiguous there.
+- A method or constructor that uses cgo's `C`, or that `//export` exports to C,
+  needs the preamble of its file and may stay there. Others must join their type,
+  into or out of a file that imports `"C"`. If the package also builds without
+  cgo, mark its cgo files with `//go:build cgo`; otherwise `-fix` can break those
+  builds.
 - Files with `//go:build` constraints are only checked against themselves, and
   generated files are skipped. XTest files form their own package group, since
   methods cannot move between them.

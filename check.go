@@ -15,8 +15,7 @@ import (
 	"strings"
 )
 
-// Violation is one method placement violation. Fix is nil when no automatic
-// move is known.
+// Violation is one method placement violation and the move that resolves it.
 type Violation struct {
 	File    string // absolute path of the misplaced method
 	Line    int    // 1-based line of the misplaced method
@@ -69,95 +68,40 @@ type file struct {
 	fset    *token.FileSet
 	path    string // absolute, cleaned
 	f       *ast.File
-	guarded bool        // carries a //go:build constraint
-	test    bool        // a _test.go file
-	nolint  []lineRange // lines where nolint directives suppress methodfilecheck
+	guarded bool // carries a //go:build constraint
+	test    bool // a _test.go file
+	cgo     bool // imports "C"
 }
 
 func newFile(fset *token.FileSet, f *ast.File) *file {
-	src := &file{
+	return &file{
 		fset:    fset,
 		path:    cleanPath(fset.Position(f.Pos()).Filename),
 		f:       f,
 		guarded: hasBuildConstraint(f),
 		test:    strings.HasSuffix(fset.Position(f.Pos()).Filename, "_test.go"),
+		cgo:     slices.ContainsFunc(f.Imports, func(imp *ast.ImportSpec) bool { return newImportSpec(imp).Path == "C" }),
 	}
-	src.nolint = src.suppressedRanges()
-	return src
 }
 
-// covered reports whether a nolint directive suppresses methodfilecheck on
-// line.
-func (f *file) covered(line int) bool {
-	return slices.ContainsFunc(f.nolint, func(r lineRange) bool { return r.from <= line && line <= r.to })
-}
-
-// keepsCovered reports whether lines [start, end] hold a declaration that
-// a directive suppressing methodfilecheck covers, the way golangci-lint
-// would suppress a diagnostic reported on that declaration.
-func (f *file) keepsCovered(start, end int) bool {
-	for _, d := range f.f.Decls {
-		if line := f.fset.Position(d.Pos()).Line; start <= line && line <= end && f.covered(line) {
-			return true
-		}
+// needsPreamble reports whether fn depends on the cgo preamble of its file,
+// because it uses C or is exported to C, so it cannot move to another file.
+func (f *file) needsPreamble(fn *ast.FuncDecl) bool {
+	if !f.cgo {
+		return false
 	}
-	return false
-}
-
-// suppressedRanges returns the line ranges in which a nolint directive
-// suppresses methodfilecheck, computed like golangci-lint's nolint filter: a
-// directive covers the lines of its comment group, extended to the end of each
-// node that starts on the next line in the group's column, such as the
-// function a doc comment directive annotates.
-func (f *file) suppressedRanges() []lineRange {
-	var directives []suppression
-	for _, g := range f.f.Comments {
-		for _, c := range g.List {
-			if suppresses(c.Text) {
-				p := f.fset.Position(g.Pos())
-				directives = append(directives, suppression{lineRange{p.Line, f.fset.Position(g.End()).Line}, p.Column})
-				break
-			}
-		}
-	}
-	if len(directives) == 0 {
-		return nil
-	}
-	ranges := make([]lineRange, 0, len(directives))
-	for _, d := range directives {
-		ranges = append(ranges, d.lines)
-	}
-	ast.Inspect(f.f, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		p := f.fset.Position(n.Pos())
-		for _, d := range directives {
-			if d.lines.to == p.Line-1 && d.col == p.Column {
-				ranges = append(ranges, lineRange{d.lines.from, max(d.lines.to, f.fset.Position(n.End()).Line)})
-			}
-		}
+	if fn.Doc != nil && slices.ContainsFunc(fn.Doc.List, func(c *ast.Comment) bool { return strings.HasPrefix(c.Text, "//export ") }) {
 		return true
-	})
-	return ranges
-}
-
-// lineRange is an inclusive range of 1-based lines.
-type lineRange struct {
-	from, to int
-}
-
-// suppression is a nolint comment group covering methodfilecheck.
-type suppression struct {
-	lines lineRange
-	col   int // column of the comment group
+	}
+	_, ok := usedNames(fn)["C"]
+	return ok
 }
 
 // run is a sequence of methods with the same receiver in one file.
 //
 // collectRuns returns maximal runs: other declarations between the methods do
 // not split them, except another receiver's methods and the receiver's own type
-// declaration. adjacent splits a run at every declaration between its methods.
+// declaration. adjacent returns the parts that can move to another file.
 type run struct {
 	receiver string
 	file     *file
@@ -182,8 +126,9 @@ func (r *run) extend(fn *ast.FuncDecl) {
 	}
 }
 
-// adjacent splits the run at the declarations between its methods, so that
-// moving its parts to another file leaves those declarations behind.
+// adjacent returns the groups of adjacent methods of the run that can move to
+// another file. Methods that need the cgo preamble of their file and the
+// declarations between the methods stay behind, and split the run.
 func (r *run) adjacent() []*run {
 	var parts []*run
 	var current *run
@@ -193,7 +138,7 @@ func (r *run) adjacent() []*run {
 		}
 		fn, ok := decl.(*ast.FuncDecl)
 		switch {
-		case !ok || fn.Recv == nil:
+		case !ok || fn.Recv == nil || r.file.needsPreamble(fn):
 			current = nil
 		case current == nil:
 			current = newRun(r.file, r.receiver, fn)
@@ -273,18 +218,6 @@ func checkGroup(files []*file) []Violation {
 			for _, part := range r.adjacent() {
 				vs = append(vs, *crossFileViolation(part, t, blocks[r.receiver+"\x00"+t.file.path]))
 			}
-		}
-	}
-	// A fix moves several declarations, within a file also those between the
-	// methods, while a directive only suppresses the violation reported on its
-	// own declaration. Keep the covered declarations in place.
-	byPath := map[string]*file{}
-	for _, src := range files {
-		byPath[src.path] = src
-	}
-	for i := range vs {
-		if fix := vs[i].Fix; fix != nil && byPath[fix.SrcFile].keepsCovered(fix.SrcStart, fix.SrcEnd) {
-			vs[i].Fix = nil
 		}
 	}
 	return vs
@@ -388,7 +321,7 @@ func checkConstructors(src *file, types map[string]*typeDecl, firstRun map[strin
 			if r := firstRun[name]; r == nil || line < r.first || t.line <= line && line <= t.endLine {
 				continue
 			}
-		} else if _, ok := methods[name]; !ok || !movable(src, t) {
+		} else if _, ok := methods[name]; !ok || !movable(src, t) || src.needsPreamble(fn) {
 			continue
 		}
 		vs = append(vs, Violation{
@@ -686,24 +619,4 @@ func rel(path string) string {
 		return path
 	}
 	return r
-}
-
-// suppresses reports whether the comment text is a nolint directive that
-// golangci-lint applies to methodfilecheck: a bare nolint, nolint:all, or a
-// list naming methodfilecheck or all, optionally followed by a // reason.
-func suppresses(text string) bool {
-	text = strings.TrimLeft(text, "/ ")
-	if text != "nolint" && !strings.HasPrefix(text, "nolint ") && !strings.HasPrefix(text, "nolint:") {
-		return false
-	}
-	if !strings.HasPrefix(text, "nolint:") || strings.HasPrefix(text, "nolint:all") {
-		return true
-	}
-	text, _, _ = strings.Cut(strings.TrimPrefix(text, "nolint:"), "//")
-	for item := range strings.SplitSeq(text, ",") {
-		if name := strings.ToLower(strings.TrimSpace(item)); name == "all" || name == "methodfilecheck" {
-			return true
-		}
-	}
-	return false
 }

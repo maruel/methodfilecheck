@@ -7,8 +7,13 @@
   moved every declaration between two methods of the receiver, such as helpers,
   tests, types and `//go:embed` variables. Each group of adjacent methods in
   the wrong file is now its own violation, so a file can report more of them.
-- A `//nolint:methodfilecheck` on the first method in the wrong file no longer
-  covers the methods that follow another declaration. Add a directive to the
-  first method of each group that must stay, or let `-fix` move the group.
+- The command ignores `nolint` directives: it reports the declarations they
+  annotate, and `-fix` moves them. golangci-lint still applies them to what the
+  plugin reports.
 - Methods with a parenthesized receiver type, such as `func (f (*Foo)) A()`, are
   now checked.
+- Methods and constructors split from their type between a file that imports
+  `"C"` and one that does not are now checked and moved by the command, except
+  those that use `C` or carry an `//export` directive. If a package also
+  builds without cgo, add `//go:build cgo` to its cgo files before you run
+  `-fix`; otherwise a move can break those builds.

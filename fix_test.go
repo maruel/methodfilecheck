@@ -258,7 +258,7 @@ func (b *Bar) A() {}
 				},
 			},
 			{
-				"nolinted constructor between methods stays",
+				"cgo file to plain file, code needing the preamble stays",
 				map[string]string{
 					"a.go": `package p
 
@@ -268,12 +268,21 @@ func (f *Foo) A() {}
 `,
 					"b.go": `package p
 
+// int one(void);
+import "C"
+
 func (f *Foo) B() {}
 
-//nolint:methodfilecheck // Kept here.
-func newFoo() *Foo { return nil }
+func (f *Foo) C() { C.one() }
 
-func (f *Foo) C() {}
+func newFoo() *Foo { C.one(); return nil }
+
+//export fooD
+func (f *Foo) D() {}
+
+func (f *Foo) E() {}
+
+func NewFoo() *Foo { return nil }
 `,
 				},
 				map[string]string{
@@ -281,17 +290,88 @@ func (f *Foo) C() {}
 
 type Foo struct{}
 
+func NewFoo() *Foo { return nil }
+
 func (f *Foo) A() {}
 
 func (f *Foo) B() {}
 
-func (f *Foo) C() {}
+func (f *Foo) E() {}
 `,
 					"b.go": `package p
 
-//nolint:methodfilecheck // Kept here.
-func newFoo() *Foo { return nil }
+// int one(void);
+import "C"
+
+func (f *Foo) C() { C.one() }
+
+func newFoo() *Foo { C.one(); return nil }
+
+//export fooD
+func (f *Foo) D() {}
 `,
+				},
+			},
+			{
+				"plain file to cgo file",
+				map[string]string{
+					"a.go": `package p
+
+// int one(void);
+import "C"
+
+type Foo struct{ v C.int }
+`,
+					"b.go": `package p
+
+import "strings"
+
+func (f *Foo) A() string { return strings.ToUpper("a") }
+
+func helper() {}
+`,
+				},
+				map[string]string{
+					"a.go": `package p
+
+// int one(void);
+import "C"
+import "strings"
+
+type Foo struct{ v C.int }
+
+func (f *Foo) A() string { return strings.ToUpper("a") }
+`,
+					"b.go": `package p
+
+func helper() {}
+`,
+				},
+			},
+			{
+				"two source files to one destination",
+				map[string]string{
+					"a.go": "package p\n\ntype Foo struct{}\n",
+					"b.go": "package p\n\nfunc (f *Foo) B() {}\n",
+					"c.go": "package p\n\nfunc (f *Foo) C() {}\n",
+				},
+				map[string]string{
+					"a.go": "package p\n\ntype Foo struct{}\n\nfunc (f *Foo) B() {}\n\nfunc (f *Foo) C() {}\n",
+					"b.go": "package p\n",
+					"c.go": "package p\n",
+				},
+			},
+			{
+				"one source file to two destinations",
+				map[string]string{
+					"a.go": "package p\n\ntype Foo struct{}\n",
+					"b.go": "package p\n\ntype Bar struct{}\n",
+					"c.go": "package p\n\nfunc (f *Foo) A() {}\n\nfunc (b *Bar) B() {}\n",
+				},
+				map[string]string{
+					"a.go": "package p\n\ntype Foo struct{}\n\nfunc (f *Foo) A() {}\n",
+					"b.go": "package p\n\ntype Bar struct{}\n\nfunc (b *Bar) B() {}\n",
+					"c.go": "package p\n",
 				},
 			},
 			{
@@ -480,65 +560,6 @@ func (f *Foo) B() {}
 			})
 		}
 	})
-	t.Run("nolinted free function inside a reopening run", func(t *testing.T) {
-		t.Parallel()
-		// A fix within a file moves the declarations between the methods too.
-		files := map[string]string{"a.go": `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-
-type Bar struct{}
-
-func (b *Bar) A() {}
-
-func (f *Foo) B() {}
-
-//nolint:methodfilecheck // Kept here.
-func helper() {}
-
-func (f *Foo) C() {}
-`}
-		pkg := pkgFromFiles(t, files)
-		vs, err := FixPackage(pkg)
-		if err == nil || !strings.Contains(err.Error(), "no fix can be applied") {
-			t.Fatalf("expected a no-fix error, got %v", err)
-		}
-		if len(vs) != 1 || vs[0].Fix != nil || !strings.Contains(vs[0].Message, "to keep Foo methods contiguous") {
-			t.Fatalf("got %s", joinViolations(vs))
-		}
-		wantFiles(t, pkg.Dir, files)
-	})
-	t.Run("nolinted method among adjacent methods", func(t *testing.T) {
-		t.Parallel()
-		// A fix moves adjacent methods together; a covered one among them leaves
-		// no fix, so nothing moves.
-		files := map[string]string{
-			"a.go": `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-`,
-			"b.go": `package p
-
-func (f *Foo) B() {}
-
-//nolint:methodfilecheck // Kept here.
-func (f *Foo) C() {}
-`,
-		}
-		pkg := pkgFromFiles(t, files)
-		vs, err := FixPackage(pkg)
-		if err == nil || !strings.Contains(err.Error(), "no fix can be applied") {
-			t.Fatalf("expected a no-fix error, got %v", err)
-		}
-		if len(vs) != 1 || vs[0].Fix != nil || !strings.Contains(vs[0].Message, "method Foo.B: move after") {
-			t.Fatalf("got %s", joinViolations(vs))
-		}
-		wantFiles(t, pkg.Dir, files)
-	})
 }
 
 func TestFix(t *testing.T) {
@@ -681,7 +702,7 @@ func (f *Foo) B(o api.Option) {}
 					t.Fatalf("expected violations, got %v, %v", vs, err)
 				}
 				for _, v := range vs {
-					if v.Fix == nil || v.Fix.SrcFile != v.Fix.DstFile {
+					if v.Fix.SrcFile != v.Fix.DstFile {
 						continue
 					}
 					start, end, replacement, ok := v.Fix.LineEdit()

@@ -40,11 +40,11 @@ const maxFixPasses = 1024
 // aliased imports, and unaliased imports whose package name is the one
 // goimports assumes from the import path. The source drops those specs once
 // unused, except that an embed import which a //go:embed directive still
-// requires becomes blank. Imports outside these
-// cases, dot imports and cgo preambles included, are left to goimports, which
-// runs on the edited files when available, on every return path, and also
-// regroups the imports. A pass computes all its edits before writing any, so
-// an edit that fails leaves the files of its pass untouched.
+// requires becomes blank. Imports outside these cases, dot imports included, are
+// left to goimports, which runs on the edited files when available, on every
+// return path, and also regroups the imports. A pass computes all its edits
+// before writing any, so an edit that fails leaves the files of its pass
+// untouched.
 func FixPackage(pkg *Package) (vs []Violation, err error) {
 	var touched []string
 	defer func() {
@@ -71,9 +71,6 @@ func FixPackage(pkg *Package) (vs []Violation, err error) {
 		edits := map[string][]byte{}
 		for i := range vs {
 			fix := vs[i].Fix
-			if fix == nil {
-				continue
-			}
 			if _, ok := edits[fix.SrcFile]; ok {
 				continue
 			}
@@ -85,9 +82,6 @@ func FixPackage(pkg *Package) (vs []Violation, err error) {
 				return vs, err
 			}
 			maps.Copy(edits, contents)
-		}
-		if len(edits) == 0 {
-			return vs, errors.New("no fix can be applied; resolve the remaining violations by hand")
 		}
 		for p, content := range edits {
 			// The file exists, so it keeps its mode.
@@ -110,7 +104,7 @@ func FixPackage(pkg *Package) (vs []Violation, err error) {
 // point, can be detected.
 func hashPackage(pkg *Package) (string, error) {
 	h := sha256.New()
-	for _, name := range append(slices.Clone(pkg.GoFiles), append(slices.Clone(pkg.CgoFiles), append(slices.Clone(pkg.TestGoFiles), pkg.XTestGoFiles...)...)...) {
+	for _, name := range slices.Concat(pkg.GoFiles, pkg.CgoFiles, pkg.TestGoFiles, pkg.XTestGoFiles) {
 		src, err := os.ReadFile(filepath.Join(pkg.Dir, name)) //nolint:gosec // The user names the packages to read.
 		if err != nil {
 			return "", err
@@ -198,7 +192,10 @@ func (fix *Fix) Contents() (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	specs := importsNamed(f, usedNames(fset, f, fix.SrcStart, fix.SrcEnd))
+	moved := slices.DeleteFunc(slices.Clone(f.Decls), func(d ast.Decl) bool {
+		return fset.Position(d.Pos()).Line < fix.SrcStart || fset.Position(d.End()).Line > fix.SrcEnd
+	})
+	specs := importsNamed(f, usedNames(moved...))
 	if dst, err = addImports(fix.DstFile, dst, specs); err != nil {
 		return nil, err
 	}
@@ -247,14 +244,10 @@ func (s *importSpec) localName() string {
 	return base
 }
 
-// usedNames returns the package names that the declarations of f within
-// lines [start, end] reference.
-func usedNames(fset *token.FileSet, f *ast.File, start, end int) map[string]struct{} {
+// usedNames returns the package names that the declarations reference.
+func usedNames(decls ...ast.Decl) map[string]struct{} {
 	used := map[string]struct{}{}
-	for _, d := range f.Decls {
-		if fset.Position(d.Pos()).Line < start || fset.Position(d.End()).Line > end {
-			continue
-		}
+	for _, d := range decls {
 		ast.Inspect(d, func(n ast.Node) bool {
 			if sel, ok := n.(*ast.SelectorExpr); ok {
 				// The parser resolves identifiers declared in the file and leaves
@@ -270,18 +263,13 @@ func usedNames(fset *token.FileSet, f *ast.File, start, end int) map[string]stru
 	return used
 }
 
-// importsNamed returns the import specs of f that declare one of names.
-// Blank, dot and cgo imports are skipped. An unaliased import whose package name
-// differs from its assumed name, such as package api at example.com/apiv2,
-// is missed; goimports resolves it.
+// importsNamed returns the import specs of f that declare one of names. An
+// unaliased import whose package name differs from its assumed name, such as
+// package api at example.com/apiv2, is missed; goimports resolves it.
 func importsNamed(f *ast.File, names map[string]struct{}) []importSpec {
 	var specs []importSpec
 	for _, imp := range f.Imports {
 		s := newImportSpec(imp)
-		// import "C" needs its cgo preamble, which cannot follow.
-		if s.Name == "_" || s.Name == "." || s.Path == "C" {
-			continue
-		}
 		if _, ok := names[s.localName()]; ok {
 			specs = append(specs, s)
 		}
@@ -327,8 +315,7 @@ func pruneImports(name string, src []byte, specs []importSpec) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	end := fset.File(f.Pos()).LineCount()
-	used := usedNames(fset, f, 1, end)
+	used := usedNames(f.Decls...)
 	embeds := hasEmbed(f)
 	for _, s := range specs {
 		if _, ok := used[s.localName()]; ok {

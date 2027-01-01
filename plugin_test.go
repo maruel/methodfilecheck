@@ -61,23 +61,15 @@ func TestSuggestedEdits(t *testing.T) {
 		t.Fatal(err)
 	}
 	vs := CheckSyntax(fset, []*ast.File{f})
-	if len(vs) != 1 || vs[0].Fix == nil {
-		t.Fatalf("expected one violation with a fix, got %+v", vs)
+	if len(vs) != 1 {
+		t.Fatalf("expected one violation, got %+v", vs)
 	}
 	edits, ok := suggestedEdits(fset, vs[0])
 	if !ok || len(edits) != 1 {
 		t.Fatalf("expected one edit, got %v, %v", edits, ok)
 	}
-	// Edits must be sorted and non-overlapping.
-	last := -1
-	for _, e := range edits {
-		start := fset.Position(e.Pos).Offset
-		if start < last {
-			t.Fatalf("edits are not sorted: %d after %d", start, last)
-		}
-		last = fset.Position(e.End).Offset
-	}
-	fixed := applyEdits(fset, []byte(src), edits)
+	start, end := fset.Position(edits[0].Pos).Offset, fset.Position(edits[0].End).Offset
+	fixed := slices.Concat([]byte(src[:start]), edits[0].NewText, []byte(src[end:]))
 	// golangci-lint runs the configured formatters over fixed files, so compare
 	// gofmt clean on both sides.
 	got, err := format.Source(fixed)
@@ -97,19 +89,18 @@ func TestSuggestedEditsCrossFile(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	fset := token.NewFileSet()
-	write(t, filepath.Join(dir, "a.go"), "package p\n\ntype Foo struct{}\n\nfunc NewFoo() *Foo { return nil }\n")
 	a, err := parser.ParseFile(fset, filepath.Join(dir, "a.go"), "package p\n\ntype Foo struct{}\n\nfunc NewFoo() *Foo { return nil }\n", parser.ParseComments)
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(dir, "b.go"), "package p\n\nfunc (f *Foo) A() {}\n")
-	b, err := parser.ParseFile(fset, filepath.Join(dir, "b.go"), "package p\n\nfunc (f *Foo) A() {}\n", parser.ParseComments)
+	write(t, filepath.Join(dir, "b.go"), "package p\n\nfunc helper() {}\n\nfunc other() {}\n\nfunc (f *Foo) A() {}\n")
+	b, err := parser.ParseFile(fset, filepath.Join(dir, "b.go"), "package p\n\nfunc helper() {}\n\nfunc other() {}\n\nfunc (f *Foo) A() {}\n", parser.ParseComments)
 	if err != nil {
 		t.Fatal(err)
 	}
 	vs := CheckSyntax(fset, []*ast.File{a, b})
-	if len(vs) != 1 || vs[0].Fix == nil {
-		t.Fatalf("expected one violation with a fix, got %+v", vs)
+	if len(vs) != 1 {
+		t.Fatalf("expected one violation, got %+v", vs)
 	}
 	if vs[0].Fix.SrcFile == vs[0].Fix.DstFile {
 		t.Fatal("expected a two-file fix")
@@ -167,68 +158,6 @@ func (f *Foo) B() {}
 	if len(got) != 1 {
 		t.Fatalf("got %q", got)
 	}
-	t.Run("nolinted declaration in run", func(t *testing.T) {
-		t.Parallel()
-		// golangci-lint filters a diagnostic by its own line only, so the fix of
-		// the reopening Foo run must not carry the covered C along.
-		dir := t.TempDir()
-		src := `package p
-
-type Foo struct{}
-
-func (f *Foo) A() {}
-
-type Bar struct{}
-
-func (b *Bar) A() {}
-
-func (f *Foo) B() {}
-
-//nolint:methodfilecheck // Kept here.
-func (f *Foo) C() {}
-`
-		path := filepath.Join(dir, "a.go")
-		write(t, path, src)
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var got []analysis.Diagnostic
-		pass := &analysis.Pass{
-			Analyzer: &analysis.Analyzer{Name: "methodfilecheck"},
-			Fset:     fset,
-			Files:    []*ast.File{f},
-			Report:   func(d analysis.Diagnostic) { got = append(got, d) },
-		}
-		if _, err := pluginRun(pass); err != nil {
-			t.Fatal(err)
-		}
-		if len(got) != 1 || !strings.Contains(got[0].Message, "method Foo.B: move after") || len(got[0].SuggestedFixes) != 0 {
-			t.Fatalf("got %+v", got)
-		}
-	})
-}
-
-// applyEdits applies the edits to the source, like golangci-lint's fixer would.
-func applyEdits(fset *token.FileSet, src []byte, edits []analysis.TextEdit) []byte {
-	type rng struct {
-		start, end int
-		text       []byte
-	}
-	rs := make([]rng, len(edits))
-	for i, e := range edits {
-		rs[i] = rng{fset.Position(e.Pos).Offset, fset.Position(e.End).Offset, e.NewText}
-	}
-	slices.SortFunc(rs, func(a, b rng) int { return a.start - b.start })
-	var out []byte
-	prev := 0
-	for _, r := range rs {
-		out = append(out, src[prev:r.start]...)
-		out = append(out, r.text...)
-		prev = r.end
-	}
-	return append(out, src[prev:]...)
 }
 
 // write writes a source file to disk.

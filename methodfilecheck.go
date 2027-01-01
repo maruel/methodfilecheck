@@ -15,9 +15,14 @@
 // constructors stay in their _test.go file.
 //
 // Violations come with a [Fix] that moves the misplaced block of code, so the
-// whole check is auto-fixable with [Fix], except that no fix moves a
-// declaration that a nolint directive naming methodfilecheck covers. [Check]
-// and [FixPackage] honor these directives the way golangci-lint does.
+// whole check is auto-fixable with [FixPackage].
+//
+// A method or constructor that uses cgo's C, or that an //export directive
+// exports to C, depends on the preamble of its file and may stay there. Other
+// methods and constructors move into and out of files that import "C". Such
+// files are only built with cgo enabled, so a move can break a package that also
+// builds without cgo. Mark its cgo files with //go:build cgo: a file with a
+// build constraint is only checked against itself.
 package methodfilecheck
 
 import (
@@ -91,26 +96,13 @@ func ListPackages(patterns []string) ([]Package, error) {
 // Check parses the package files and returns the misplaced methods and
 // constructors, sorted by file then line. Each group of adjacent methods in
 // another file than their type is one [Violation]; within a file, each method
-// run is one. Check drops the violations that a nolint
-// directive naming methodfilecheck suppresses, the way golangci-lint does: the
-// directive covers the declaration it annotates or the line it ends. A
-// violation whose fix would move a covered declaration, such as a group of
-// methods holding one, keeps no [Fix], so [FixPackage] leaves it in place and
-// reports it.
+// run is one.
 func Check(pkg *Package) ([]Violation, error) {
 	fset := token.NewFileSet()
 	var violations []Violation
-	for _, group := range []struct {
-		names []string
-		xtest bool
-	}{
-		{pkg.GoFiles, false},
-		{pkg.CgoFiles, false},
-		{pkg.TestGoFiles, false},
-		{pkg.XTestGoFiles, true},
-	} {
+	for _, names := range [][]string{slices.Concat(pkg.GoFiles, pkg.CgoFiles), pkg.TestGoFiles, pkg.XTestGoFiles} {
 		var files []*file
-		for _, name := range group.names {
+		for _, name := range names {
 			path := filepath.Join(pkg.Dir, name)
 			f, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
 			if err != nil {
@@ -121,15 +113,7 @@ func Check(pkg *Package) ([]Violation, error) {
 			}
 			files = append(files, newFile(fset, f))
 		}
-		byPath := map[string]*file{}
-		for _, f := range files {
-			byPath[f.path] = f
-		}
-		for _, v := range checkGroup(files) {
-			if !byPath[v.File].covered(v.Line) {
-				violations = append(violations, v)
-			}
-		}
+		violations = append(violations, checkGroup(files)...)
 	}
 	slices.SortFunc(violations, func(a, b Violation) int {
 		if c := strings.Compare(a.File, b.File); c != 0 {
@@ -143,10 +127,7 @@ func Check(pkg *Package) ([]Violation, error) {
 // CheckSyntax reports violations for already parsed files belonging to one
 // package, skipping generated files. It is meant for integrations like
 // golangci-lint module plugins that parse the code themselves. The file names
-// in fset must be absolute. It does not sort the violations, and it reports
-// the ones nolint directives cover: golangci-lint filters them and needs them
-// to detect unused directives. As with [Check], no fix moves a covered
-// declaration.
+// in fset must be absolute. It does not sort the violations.
 func CheckSyntax(fset *token.FileSet, files []*ast.File) []Violation {
 	var parsed []*file
 	for _, f := range files {
